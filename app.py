@@ -18,21 +18,36 @@ if not st.session_state.authenticated:
     with login_box.container():
         entered_password = st.text_input(
             "أدخل الرقم السري للدخول",
+            value="",
             type="password",
-            key="pwd_input",
+            autocomplete="off",
         ).strip()
+        submit_btn = st.button("دخول", type="primary")
+
         expected_password = str(
             st.secrets.get("app_password") or st.secrets.get("password") or ""
         ).strip()
 
-        if entered_password:
-            if not expected_password or entered_password == expected_password:
+        if submit_btn or entered_password:
+            if not entered_password:
+                st.warning("يرجى إدخال الرقم السري.")
+            elif not expected_password or entered_password == expected_password:
                 st.session_state.authenticated = True
+                entered_password = ""
                 login_box.empty()
                 st.rerun()
             else:
                 st.error("الرقم السري غير صحيح.")
-        st.stop()
+    st.stop()
+
+with st.sidebar:
+    st.markdown("### الجلسة")
+    if st.button("تسجيل الخروج", use_container_width=True):
+        st.session_state.authenticated = False
+        st.session_state.pop("sheets_data", None)
+        st.session_state.pop("reports_df", None)
+        st.session_state.pop("loaded_file_id", None)
+        st.rerun()
 
 st.title("تنقلات الموظفين")
 
@@ -189,7 +204,6 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                     if col_total:
                         df_inst.at[idx, col_total] = format_num(total_num)
 
-                    # تحديد العمودين الأخيرين قبل عمود الجمع المدمج وتجميعهما
                     candidate_cols = [c for c in df_inst.columns if c != combined_col_name]
                     if len(candidate_cols) >= 2:
                         second_last_col = candidate_cols[-2]
