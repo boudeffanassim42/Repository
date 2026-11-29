@@ -8,7 +8,7 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# 1. التحقق من الرقم السري وإخفاء شاشة الدخول بعد النجاح
+# 1. التحقق بالرقم السري فقط وإخفاء شاشة الدخول بعد النجاح
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 
@@ -34,50 +34,51 @@ if not st.session_state.authenticated:
                 st.error("الرقم السري غير صحيح.")
         st.stop()
 
-# 2. عنوان التطبيق بعد الدخول
+# 2. العنوان ورفع ملف الإكسل الأساسي فقط
 st.title("تنقلات الموظفين")
 
-# 3. تفعيل رفع ملفين (الملف الأساسي وملف المؤسسات أو الملف الثاني)
-col_f1, col_f2 = st.columns(2)
-with col_f1:
-    file_1 = st.file_uploader("الملف الأول (الحركة / الموظفون)", type=["xlsx", "xls"], key="file_1")
-with col_f2:
-    file_2 = st.file_uploader("الملف الثاني (المؤسسات / مرجع إضافي)", type=["xlsx", "xls"], key="file_2")
+uploaded_file = st.file_uploader(
+    "اختر ملف الإكسل (.xlsx)",
+    type=["xlsx", "xls"],
+    key="main_excel_file",
+)
+
 
 def run_movement(sheets_dict: dict) -> dict:
     # ضع هنا منطق حساب الحركة الفعلي وتحديث ورقة النتائج
     return sheets_dict
 
-if file_1 is not None:
-    if "sheets_data" not in st.session_state or st.session_state.get("last_f1") != file_1.name:
-        xl1 = pd.ExcelFile(file_1)
-        data = {f"ملف1 - {name}": pd.read_excel(xl1, sheet_name=name) for name in xl1.sheet_names}
 
-        if file_2 is not None:
-            xl2 = pd.ExcelFile(file_2)
-            for name in xl2.sheet_names:
-                data[f"ملف2 - {name}"] = pd.read_excel(xl2, sheet_name=name)
+if uploaded_file is not None:
+    file_id = f"{uploaded_file.name}_{uploaded_file.size}"
 
-        st.session_state.sheets_data = data
-        st.session_state.last_f1 = file_1.name
+    if st.session_state.get("loaded_file_id") != file_id:
+        excel_file = pd.ExcelFile(uploaded_file)
+        st.session_state.sheets_data = {
+            name: pd.read_excel(excel_file, sheet_name=name)
+            for name in excel_file.sheet_names
+        }
+        st.session_state.loaded_file_id = file_id
 
-    # 4. زر الحركة ظاهر ومباشر
+    # 3. زر تشغيل الحركة
     if st.button("تشغيل الحركة", type="primary"):
         st.session_state.sheets_data = run_movement(st.session_state.sheets_data)
         st.success("تم تنفيذ الحركة وتحديث البيانات.")
 
+    # 4. عرض جميع الأوراق والتعديل المباشر
     sheet_names = list(st.session_state.sheets_data.keys())
     tabs = st.tabs(sheet_names)
     for tab, name in zip(tabs, sheet_names):
         with tab:
-            edited = st.data_editor(
+            edited_df = st.data_editor(
                 st.session_state.sheets_data[name],
                 num_rows="dynamic",
                 use_container_width=True,
-                key=f"ed_{name}",
+                key=f"editor_{file_id}_{name}",
             )
-            st.session_state.sheets_data[name] = edited
+            st.session_state.sheets_data[name] = edited_df
 
+    # 5. تحميل ملف الإكسل بعد التعديل
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         for name, df_item in st.session_state.sheets_data.items():
@@ -85,8 +86,9 @@ if file_1 is not None:
     output.seek(0)
 
     st.download_button(
-        "تحميل النتائج بصيغة Excel",
+        label="تحميل ملف الإكسل بعد التعديل",
         data=output,
-        file_name="نتائج_الحركة.xlsx",
+        file_name="الحركة_معدّل.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
