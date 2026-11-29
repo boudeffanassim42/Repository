@@ -11,90 +11,56 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-if "authenticated" not in st.session_state:
-    st.session_state.authenticated = False
 
-if not st.session_state.authenticated:
-    st.title("تنقلات الموظفين")
-    login_box = st.empty()
-    with login_box.container():
-        entered_password = st.text_input(
-            "أدخل الرقم السري للدخول",
-            value="",
-            type="password",
-            autocomplete="off",
-        ).strip()
-        submit_btn = st.button("دخول", type="primary")
+def find_header_image() -> tuple[str, str] | None:
+    base_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else "."
+    names = [
+        "sunset-forest.jpg.webp",
+        "sunset-forest.webp",
+        "sunset-forest.jpg",
+        "sunset-forest.jpeg",
+        "sunset-forest.png",
+        "sunset_forest.jpg.webp",
+        "sunset_forest.webp",
+        "sunset_forest.jpg",
+        "sunset_forest.jpeg",
+        "sunset_forest.png",
+    ]
+    candidates = []
+    for n in names:
+        candidates.extend([
+            n,
+            os.path.join(base_dir, n),
+            os.path.join("assets", n),
+            os.path.join(base_dir, "assets", n),
+        ])
 
-        expected_password = str(
-            st.secrets.get("app_password") or st.secrets.get("password") or ""
-        ).strip()
+    found_path = next((p for p in candidates if os.path.exists(p)), None)
+    if not found_path:
+        return None
 
-        if submit_btn or entered_password:
-            if not entered_password:
-                st.warning("يرجى إدخال الرقم السري.")
-            elif not expected_password or entered_password == expected_password:
-                st.session_state.authenticated = True
-                entered_password = ""
-                login_box.empty()
-                st.rerun()
-            else:
-                st.error("الرقم السري غير صحيح.")
-    st.stop()
+    with open(found_path, "rb") as img_file:
+        encoded_img = base64.b64encode(img_file.read()).decode("utf-8")
 
-with st.sidebar:
-    st.markdown("### الجلسة")
-    if st.button("تسجيل الخروج", use_container_width=True):
-        st.session_state.authenticated = False
-        st.session_state.pop("sheets_data", None)
-        st.session_state.pop("reports_df", None)
-        st.session_state.pop("loaded_file_id", None)
-        st.rerun()
+    ext = os.path.splitext(found_path)[1].lower().lstrip(".")
+    mime_map = {
+        "png": "image/png",
+        "webp": "image/webp",
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+    }
+    return mime_map.get(ext, "image/jpeg"), encoded_img
 
 
 def render_styled_header(
     title: str = "تنقلات الموظفين",
     subtitle: str = "منظومة متابعة الحركة وتقارير المؤسسات",
-    image_candidates: list[str] | None = None,
 ):
-    if image_candidates is None:
-        base_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else "."
-        names = [
-            "sunset-forest.jpg.webp",
-            "sunset-forest.webp",
-            "sunset-forest.jpg",
-            "sunset-forest.jpeg",
-            "sunset-forest.png",
-            "sunset_forest.jpg.webp",
-            "sunset_forest.webp",
-            "sunset_forest.jpg",
-            "sunset_forest.jpeg",
-            "sunset_forest.png",
-        ]
-        image_candidates = []
-        for n in names:
-            image_candidates.append(n)
-            image_candidates.append(os.path.join(base_dir, n))
-            image_candidates.append(os.path.join("assets", n))
-            image_candidates.append(os.path.join(base_dir, "assets", n))
-
-    found_path = next((p for p in image_candidates if os.path.exists(p)), None)
-
-    if found_path:
-        with open(found_path, "rb") as img_file:
-            encoded_img = base64.b64encode(img_file.read()).decode("utf-8")
-
-        ext = os.path.splitext(found_path)[1].lower().lstrip(".")
-        mime_map = {
-            "png": "image/png",
-            "webp": "image/webp",
-            "jpg": "image/jpeg",
-            "jpeg": "image/jpeg",
-        }
-        mime_type = mime_map.get(ext, "image/jpeg")
-
+    img_data = find_header_image()
+    if img_data:
+        mime_type, encoded_img = img_data
         bg_css = (
-            f"background-image: linear-gradient(rgba(15, 23, 42, 0.55), rgba(15, 23, 42, 0.55)), "
+            f"background-image: linear-gradient(rgba(15, 23, 42, 0.58), rgba(15, 23, 42, 0.58)), "
             f"url('data:{mime_type};base64,{encoded_img}');"
             "background-size: cover;"
             "background-position: center;"
@@ -135,6 +101,77 @@ def render_styled_header(
         unsafe_allow_html=True,
     )
 
+
+def apply_login_backdrop():
+    img_data = find_header_image()
+    if img_data:
+        mime_type, encoded_img = img_data
+        st.markdown(
+            f"""
+            <style>
+            .stApp {{
+                background-image: linear-gradient(rgba(15, 23, 42, 0.68), rgba(15, 23, 42, 0.68)),
+                url('data:{mime_type};base64,{encoded_img}');
+                background-size: cover;
+                background-position: center;
+                background-attachment: fixed;
+            }}
+            [data-testid="stForm"] {{
+                background: rgba(15, 23, 42, 0.72);
+                padding: 20px 22px;
+                border-radius: 12px;
+                border: 1px solid rgba(255, 255, 255, 0.16);
+            }}
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+if "authenticated" not in st.session_state:
+    st.session_state.authenticated = False
+
+if not st.session_state.authenticated:
+    apply_login_backdrop()
+    render_styled_header(
+        title="تنقلات الموظفين",
+        subtitle="يرجى إدخال الرقم السري للمتابعة",
+    )
+    login_box = st.empty()
+    with login_box.container():
+        with st.form("login_form", clear_on_submit=True):
+            entered_password = st.text_input(
+                "أدخل الرقم السري للدخول",
+                value="",
+                type="password",
+                autocomplete="new-password",
+            ).strip()
+            submitted = st.form_submit_button("دخول", type="primary")
+
+        expected_password = str(
+            st.secrets.get("app_password") or st.secrets.get("password") or ""
+        ).strip()
+
+        if submitted:
+            if not entered_password:
+                st.warning("يرجى إدخال الرقم السري.")
+            elif not expected_password or entered_password == expected_password:
+                st.session_state.authenticated = True
+                entered_password = ""
+                login_box.empty()
+                st.rerun()
+            else:
+                st.error("الرقم السري غير صحيح.")
+    st.stop()
+
+with st.sidebar:
+    st.markdown("### الجلسة")
+    if st.button("تسجيل الخروج", use_container_width=True):
+        st.session_state.authenticated = False
+        st.session_state.pop("sheets_data", None)
+        st.session_state.pop("reports_df", None)
+        st.session_state.pop("loaded_file_id", None)
+        st.rerun()
 
 render_styled_header()
 
