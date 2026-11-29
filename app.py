@@ -1,6 +1,4 @@
-import base64
 import io
-import os
 import re
 import pandas as pd
 import streamlit as st
@@ -11,139 +9,11 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-
-def find_header_image() -> tuple[str, str] | None:
-    base_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else "."
-    names = [
-        "sunset-forest.jpg.webp",
-        "sunset-forest.webp",
-        "sunset-forest.jpg",
-        "sunset-forest.jpeg",
-        "sunset-forest.png",
-        "sunset_forest.jpg.webp",
-        "sunset_forest.webp",
-        "sunset_forest.jpg",
-        "sunset_forest.jpeg",
-        "sunset_forest.png",
-    ]
-    candidates = []
-    for n in names:
-        candidates.extend([
-            n,
-            os.path.join(base_dir, n),
-            os.path.join("assets", n),
-            os.path.join(base_dir, "assets", n),
-        ])
-
-    found_path = next((p for p in candidates if os.path.exists(p)), None)
-    if not found_path:
-        return None
-
-    with open(found_path, "rb") as img_file:
-        encoded_img = base64.b64encode(img_file.read()).decode("utf-8")
-
-    ext = os.path.splitext(found_path)[1].lower().lstrip(".")
-    mime_map = {
-        "png": "image/png",
-        "webp": "image/webp",
-        "jpg": "image/jpeg",
-        "jpeg": "image/jpeg",
-    }
-    return mime_map.get(ext, "image/jpeg"), encoded_img
-
-
-def render_styled_header(
-    title: str = "تنقلات الموظفين",
-    subtitle: str = "منظومة متابعة الحركة وتقارير المؤسسات",
-):
-    img_data = find_header_image()
-    if img_data:
-        mime_type, encoded_img = img_data
-        bg_css = (
-            f"background-image: linear-gradient(rgba(15, 23, 42, 0.55), rgba(15, 23, 42, 0.55)), "
-            f"url('data:{mime_type};base64,{encoded_img}');"
-            "background-size: cover;"
-            "background-position: center;"
-        )
-    else:
-        bg_css = "background: linear-gradient(135deg, #2c3e50 0%, #8e5430 100%);"
-
-    st.markdown(
-        f"""
-        <style>
-        .app-hero-banner {{
-            {bg_css}
-            padding: 26px 30px;
-            border-radius: 14px;
-            margin-bottom: 20px;
-            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
-            border: 1px solid rgba(255, 255, 255, 0.18);
-        }}
-        .app-hero-banner h1 {{
-            margin: 0;
-            font-size: 2rem;
-            font-weight: 700;
-            color: #ffffff !important;
-            text-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
-        }}
-        .app-hero-banner p {{
-            margin: 6px 0 0 0;
-            font-size: 1rem;
-            color: #f8fafc !important;
-            text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
-        }}
-        </style>
-        <div class="app-hero-banner">
-            <h1>{title}</h1>
-            <p>{subtitle}</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def apply_login_backdrop():
-    img_data = find_header_image()
-    if img_data:
-        mime_type, encoded_img = img_data
-        st.markdown(
-            f"""
-            <style>
-            .stApp,
-            [data-testid="stAppViewContainer"],
-            [data-testid="stAppViewContainer"] > .main {{
-                background-image: linear-gradient(rgba(15, 23, 42, 0.55), rgba(15, 23, 42, 0.55)),
-                url('data:{mime_type};base64,{encoded_img}') !important;
-                background-size: cover !important;
-                background-position: center center !important;
-                background-repeat: no-repeat !important;
-                background-attachment: fixed !important;
-            }}
-            [data-testid="stHeader"] {{
-                background: transparent !important;
-            }}
-            [data-testid="stForm"] {{
-                background: rgba(15, 23, 42, 0.72);
-                padding: 20px 22px;
-                border-radius: 12px;
-                border: 1px solid rgba(255, 255, 255, 0.18);
-                backdrop-filter: blur(4px);
-            }}
-            </style>
-            """,
-            unsafe_allow_html=True,
-        )
-
-
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 
 if not st.session_state.authenticated:
-    apply_login_backdrop()
-    render_styled_header(
-        title="تنقلات الموظفين",
-        subtitle="يرجى إدخال الرقم السري للمتابعة",
-    )
+    st.title("تنقلات الموظفين")
     login_box = st.empty()
     with login_box.container():
         with st.form("login_form", clear_on_submit=True):
@@ -180,7 +50,7 @@ with st.sidebar:
         st.session_state.pop("loaded_file_id", None)
         st.rerun()
 
-render_styled_header()
+st.title("تنقلات الموظفين")
 
 
 def clean_str(val) -> str:
