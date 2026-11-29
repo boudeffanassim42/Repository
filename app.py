@@ -60,7 +60,7 @@ def render_styled_header(
     if img_data:
         mime_type, encoded_img = img_data
         bg_css = (
-            f"background-image: linear-gradient(rgba(15, 23, 42, 0.58), rgba(15, 23, 42, 0.58)), "
+            f"background-image: linear-gradient(rgba(15, 23, 42, 0.55), rgba(15, 23, 42, 0.55)), "
             f"url('data:{mime_type};base64,{encoded_img}');"
             "background-size: cover;"
             "background-position: center;"
@@ -109,18 +109,25 @@ def apply_login_backdrop():
         st.markdown(
             f"""
             <style>
-            .stApp {{
-                background-image: linear-gradient(rgba(15, 23, 42, 0.68), rgba(15, 23, 42, 0.68)),
-                url('data:{mime_type};base64,{encoded_img}');
-                background-size: cover;
-                background-position: center;
-                background-attachment: fixed;
+            .stApp,
+            [data-testid="stAppViewContainer"],
+            [data-testid="stAppViewContainer"] > .main {{
+                background-image: linear-gradient(rgba(15, 23, 42, 0.55), rgba(15, 23, 42, 0.55)),
+                url('data:{mime_type};base64,{encoded_img}') !important;
+                background-size: cover !important;
+                background-position: center center !important;
+                background-repeat: no-repeat !important;
+                background-attachment: fixed !important;
+            }}
+            [data-testid="stHeader"] {{
+                background: transparent !important;
             }}
             [data-testid="stForm"] {{
                 background: rgba(15, 23, 42, 0.72);
                 padding: 20px 22px;
                 border-radius: 12px;
-                border: 1px solid rgba(255, 255, 255, 0.16);
+                border: 1px solid rgba(255, 255, 255, 0.18);
+                backdrop-filter: blur(4px);
             }}
             </style>
             """,
