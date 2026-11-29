@@ -1,4 +1,5 @@
 import io
+import re
 import pandas as pd
 import streamlit as st
 
@@ -8,7 +9,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# 1. التحقق بالرقم السري فقط وإخفاء شاشة الدخول بعد النجاح
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 
@@ -40,12 +40,25 @@ st.title("تنقلات الموظفين")
 def clean_str(val) -> str:
     if pd.isna(val):
         return ""
-    return str(val).strip()
+    s = str(val).strip()
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def norm_key(val: str) -> str:
+    """تطبيع النص للمطابقة الذكية دون تغيير النص الأصلي المعروض"""
+    s = clean_str(val).lower()
+    s = re.sub(r"[إأآا]", "ا", s)
+    s = re.sub(r"ى", "ي", s)
+    s = re.sub(r"ة", "ه", s)
+    s = re.sub(r"ؤ", "و", s)
+    s = re.sub(r"ئ", "ي", s)
+    return s
 
 
 def find_col(df: pd.DataFrame, candidates: list[str], fallback_idx: int | None = None) -> str | None:
     for col in df.columns:
-        c_clean = str(col).strip()
+        c_clean = clean_str(col)
         for cand in candidates:
             if c_clean == cand or cand in c_clean:
                 return col
@@ -54,14 +67,24 @@ def find_col(df: pd.DataFrame, candidates: list[str], fallback_idx: int | None =
     return None
 
 
-def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
-    updated = {k: v.copy() for k, v in sheets_dict.items()}
+def to_num(val) -> float:
+    num = pd.to_numeric(val, errors="coerce")
+    return 0.0 if pd.isna(num) else float(num)
 
-    # تحديد ورقة الموظفين والمؤسسات (مع تجاهل ورقة النتائج إن وُجدت)
-    emp_key = next((k for k in updated if "الموظف" in k), None)
-    inst_key = next((k for k in updated if "المؤسس" in k), None)
+
+def format_num(val: float) -> int | float:
+    return int(val) if float(val).is_integer() else round(float(val), 2)
+
+
+def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
+    updated = {k: v.copy() for k, v in sheets_dict.items() if norm_key(k) != "النتائج"}
+
+    emp_key = next((k for k in updated if "موظف" in norm_key(k)), None)
+    inst_key = next((k for k in updated if "مؤسس" in norm_key(k)), None)
 
     reports_rows = []
+    outgoing_by_norm = {}
+    incoming_by_norm = {}
 
     if emp_key is not None:
         df_emp = updated[emp_key].copy()
@@ -73,10 +96,6 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
         col_granted_inst = find_col(df_emp, ["المؤسسة الممنوحة"], 14)
         col_decision = find_col(df_emp, ["القرار", "الملاحظة"], 15)
 
-        # حساب الأعمدة وتوليد تقرير كل مؤسسة
-        outgoing_counts = {}
-        incoming_counts = {}
-
         for _, row in df_emp.iterrows():
             emp_id = clean_str(row[col_num]) if col_num else ""
             full_name = " ".join(
@@ -85,8 +104,8 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                     clean_str(row[col_lname]) if col_lname else "",
                 ] if p
             ).strip()
-            if not full_name:
-                full_name = clean_str(row[col_lname]) if col_lname else ""
+            if not full_name and col_lname:
+                full_name = clean_str(row[col_lname])
 
             curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
             granted_inst = clean_str(row[col_granted_inst]) if col_granted_inst else ""
@@ -95,46 +114,46 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             if not curr_inst and not granted_inst and not full_name:
                 continue
 
-            # هل غادر المؤسسة الحالية إلى مؤسسة أخرى؟
-            left_curr = bool(curr_inst and granted_inst and curr_inst != granted_inst)
-            # هل التحق بالمؤسسة الممنوحة قادماً من مؤسسة أخرى؟
-            arrived_granted = bool(granted_inst and curr_inst and granted_inst != curr_inst)
+            curr_norm = norm_key(curr_inst)
+            granted_norm = norm_key(granted_inst)
+
+            left_curr = bool(curr_norm and granted_norm and curr_norm != granted_norm)
+            arrived_granted = bool(granted_norm and curr_norm and granted_norm != curr_norm)
 
             if left_curr:
-                outgoing_counts[curr_inst] = outgoing_counts.get(curr_inst, 0) + 1
+                outgoing_by_norm[curr_norm] = outgoing_by_norm.get(curr_norm, 0) + 1
             if arrived_granted:
-                incoming_counts[granted_inst] = incoming_counts.get(granted_inst, 0) + 1
+                incoming_by_norm[granted_norm] = incoming_by_norm.get(granted_norm, 0) + 1
 
-            # سجل الموظف في مؤسسته الحالية
             if curr_inst:
                 if left_curr:
                     status_curr = "مغادر / محوّل"
-                    dest_or_src = f"الوجهة: {granted_inst}"
+                    relation_info = f"الوجهة: {granted_inst}"
                 else:
                     status_curr = "مثبّت / مستقر"
-                    dest_or_src = "في منصبه الأصلي"
+                    relation_info = "في منصبه الأصلي"
 
                 reports_rows.append({
                     "المؤسسة": curr_inst,
+                    "_inst_norm": curr_norm,
                     "رقم": emp_id,
                     "الموظف": full_name,
                     "الصفة في المؤسسة": status_curr,
-                    "التفاصيل / الوجهة / المصدر": dest_or_src,
+                    "الوجهة / المصدر": relation_info,
                     "القرار": decision,
                 })
 
-            # سجل الموظف المحوّل حديثاً في المؤسسة الممنوحة
             if arrived_granted:
                 reports_rows.append({
                     "المؤسسة": granted_inst,
+                    "_inst_norm": granted_norm,
                     "رقم": emp_id,
                     "الموظف": full_name,
                     "الصفة في المؤسسة": "محوّل إليها حديثاً",
-                    "التفاصيل / الوجهة / المصدر": f"قادم من: {curr_inst}",
+                    "الوجهة / المصدر": f"قادم من: {curr_inst}",
                     "القرار": decision,
                 })
 
-        # تحديث جدول المؤسسات تلقائياً
         if inst_key is not None:
             df_inst = updated[inst_key].copy()
             col_inst_name = find_col(df_inst, ["المؤسسة"], 0)
@@ -144,27 +163,40 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             col_total = find_col(df_inst, ["المجموع"], 4)
             col_trans_to = find_col(df_inst, ["المناصب المحول إليها", "المحول إليها"], 5)
 
+            combined_col_name = "مجموع العمودين الأخيرين"
+            if combined_col_name not in df_inst.columns:
+                df_inst[combined_col_name] = 0
+
             if col_inst_name:
                 for idx, i_row in df_inst.iterrows():
                     inst_name = clean_str(i_row[col_inst_name])
                     if not inst_name:
                         continue
 
-                    pot_vac_val = outgoing_counts.get(inst_name, 0)
-                    trans_to_val = incoming_counts.get(inst_name, 0)
+                    i_norm = norm_key(inst_name)
+                    pot_vac_val = int(outgoing_by_norm.get(i_norm, 0))
+                    trans_to_val = int(incoming_by_norm.get(i_norm, 0))
 
                     if col_pot_vac:
                         df_inst.at[idx, col_pot_vac] = pot_vac_val
                     if col_trans_to:
                         df_inst.at[idx, col_trans_to] = trans_to_val
 
-                    vac_val = pd.to_numeric(df_inst.at[idx, col_vacant], errors="coerce") if col_vacant else 0
-                    res_val = pd.to_numeric(df_inst.at[idx, col_reserved], errors="coerce") if col_reserved else 0
-                    vac_val = 0 if pd.isna(vac_val) else vac_val
-                    res_val = 0 if pd.isna(res_val) else res_val
+                    vac_val = to_num(df_inst.at[idx, col_vacant]) if col_vacant else 0.0
+                    res_val = to_num(df_inst.at[idx, col_reserved]) if col_reserved else 0.0
+                    total_num = vac_val + res_val + pot_vac_val
 
                     if col_total:
-                        df_inst.at[idx, col_total] = vac_val + res_val + pot_vac_val
+                        df_inst.at[idx, col_total] = format_num(total_num)
+
+                    # تحديد العمودين الأخيرين قبل عمود الجمع المدمج وتجميعهما
+                    candidate_cols = [c for c in df_inst.columns if c != combined_col_name]
+                    if len(candidate_cols) >= 2:
+                        second_last_col = candidate_cols[-2]
+                        last_col = candidate_cols[-1]
+                        val_a = to_num(df_inst.at[idx, second_last_col])
+                        val_b = to_num(df_inst.at[idx, last_col])
+                        df_inst.at[idx, combined_col_name] = format_num(val_a + val_b)
 
             updated[inst_key] = df_inst
 
@@ -186,6 +218,7 @@ if uploaded_file is not None:
         st.session_state.sheets_data = {
             name: pd.read_excel(excel_file, sheet_name=name)
             for name in excel_file.sheet_names
+            if norm_key(name) != "النتائج"
         }
         st.session_state.reports_df = pd.DataFrame()
         st.session_state.loaded_file_id = file_id
@@ -194,7 +227,7 @@ if uploaded_file is not None:
         updated_sheets, df_rep = run_movement(st.session_state.sheets_data)
         st.session_state.sheets_data = updated_sheets
         st.session_state.reports_df = df_rep
-        st.success("تم تشغيل الحركة وتحديث جدول المؤسسات وتوليد التقارير.")
+        st.success("تم تشغيل الحركة وتحديث جدول المؤسسات وتوليد التقارير بنجاح.")
 
     sheet_names = list(st.session_state.sheets_data.keys())
     has_reports = not st.session_state.reports_df.empty
@@ -202,7 +235,6 @@ if uploaded_file is not None:
 
     tabs = st.tabs(tab_titles)
 
-    # تبويبات أوراق الإكسل مع التعديل المباشر
     for tab, name in zip(tabs[: len(sheet_names)], sheet_names):
         with tab:
             edited_df = st.data_editor(
@@ -213,27 +245,40 @@ if uploaded_file is not None:
             )
             st.session_state.sheets_data[name] = edited_df
 
-    # تبويب تقارير المؤسسات الشاملة
     if has_reports:
         with tabs[-1]:
             st.subheader("تقارير المؤسسات الشاملة")
-            df_rep = st.session_state.reports_df
-            inst_list = ["الكل"] + sorted(df_rep["المؤسسة"].dropna().unique().tolist())
-            selected_inst = st.selectbox("اختر مؤسسة لعرض تقريرها الكامل", inst_list)
+            df_rep = st.session_state.reports_df.copy()
+
+            inst_options = ["الكل"] + sorted(df_rep["المؤسسة"].dropna().unique().tolist())
+            selected_inst = st.selectbox("اختر مؤسسة لعرض تقريرها الكامل", inst_options)
 
             if selected_inst == "الكل":
-                st.dataframe(df_rep, use_container_width=True)
+                scoped_df = df_rep
             else:
-                filtered_rep = df_rep[df_rep["المؤسسة"] == selected_inst]
-                st.dataframe(filtered_rep, use_container_width=True)
+                sel_norm = norm_key(selected_inst)
+                scoped_df = df_rep[df_rep["_inst_norm"] == sel_norm]
 
-    # تصدير ملف الإكسل بعد التعديل (مع تضمين تقرير المؤسسات إن وُجد)
+            stable_count = int((scoped_df["الصفة في المؤسسة"] == "مثبّت / مستقر").sum())
+            outgoing_count = int((scoped_df["الصفة في المؤسسة"] == "مغادر / محوّل").sum())
+            incoming_count = int((scoped_df["الصفة في المؤسسة"] == "محوّل إليها حديثاً").sum())
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("إجمالي السجلات", len(scoped_df))
+            m2.metric("المثبّتون / المستقرون", stable_count)
+            m3.metric("المغادرون / المحوّلون", outgoing_count)
+            m4.metric("المحوّلون إليها حديثاً", incoming_count)
+
+            view_df = scoped_df.drop(columns=["_inst_norm"], errors="ignore")
+            st.dataframe(view_df, use_container_width=True)
+
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         for name, df_item in st.session_state.sheets_data.items():
             df_item.to_excel(writer, sheet_name=name[:31], index=False)
         if has_reports:
-            st.session_state.reports_df.to_excel(writer, sheet_name="تقارير_المؤسسات", index=False)
+            export_rep = st.session_state.reports_df.drop(columns=["_inst_norm"], errors="ignore")
+            export_rep.to_excel(writer, sheet_name="تقارير_المؤسسات", index=False)
     output.seek(0)
 
     st.download_button(
