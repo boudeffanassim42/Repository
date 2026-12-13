@@ -254,7 +254,7 @@ def sanitize_df_display(df: pd.DataFrame) -> pd.DataFrame:
                 new_r[col] = v
         rows.append(new_r)
     if not rows:
-        return pd.DataFrame(columns=df.columns)
+        return pd.DataFrame(columns=df.columns).astype(object)
     return pd.DataFrame(rows, columns=df.columns).astype(object)
 
 
@@ -376,11 +376,15 @@ def sort_by_criterion_only(
     work["_c_grp"] = keys.apply(lambda x: x[0])
     work["_c_val"] = keys.apply(lambda x: x[1])
 
-    sorted_df = work.sort_values(
-        by=["_c_grp", "_c_val"],
-        ascending=[True, True],
-        kind="mergesort",
-    ).drop(columns=["_c_grp", "_c_val"]).reset_index(drop=True)
+    sorted_df = (
+        work.sort_values(
+            by=["_c_grp", "_c_val"],
+            ascending=[True, True],
+            kind="mergesort",
+        )
+        .drop(columns=["_c_grp", "_c_val"])
+        .reset_index(drop=True)
+    )
     return sorted_df
 
 
@@ -443,16 +447,23 @@ def match_existing_institution(raw_name: str, inst_pool: dict[str, dict]) -> str
     return None
 
 
-def try_assign_slot(
+def try_assign_target_slot(
     target_norm: str,
     curr_norm: str,
     post_t: str,
+    is_forced: bool,
     inst_pool: dict[str, dict],
     used_vacant_by_norm: dict[str, int],
     used_freed_by_norm: dict[str, int],
     used_forced_by_norm: dict[str, int],
 ) -> bool:
-    """إسناد منصب متاح في مؤسسة موجودة بالخريطة وتحرير منصب المغادر كشاغر"""
+    """
+    إسناد منصب متاح في المؤسسة المطلوبة حسب نوع المنصب:
+    - الموظف المجبر يأخذ أولاً من المناصب المخصصة للمجبر (إذا وُجدت) ثم الشواغر/المحررة.
+    - غير المجبر يأخذ من الشواغر أو المناصب المحررة أو المخصصة.
+    - إذا انتقل الموظف من مؤسسته الحالية، يُحرَّر منصبه كشاغر، وإذا كان منصب المغادر "محتمل الشغور"
+      فهو محصّن ولا يُتاح لغيره إلا بعد مغادرة صاحبه، مع خصم محتمل الشغور من مؤسسته الأصلية.
+    """
     if not target_norm or target_norm not in inst_pool:
         return False
     if curr_norm and target_norm == curr_norm:
@@ -461,18 +472,32 @@ def try_assign_slot(
     slot_info = inst_pool[target_norm]
     assigned_ok = False
 
-    if slot_info["vac_left"] > 0:
-        slot_info["vac_left"] -= 1
-        used_vacant_by_norm[target_norm] = used_vacant_by_norm.get(target_norm, 0) + 1
-        assigned_ok = True
-    elif slot_info["freed_vac"] > 0:
-        slot_info["freed_vac"] -= 1
-        used_freed_by_norm[target_norm] = used_freed_by_norm.get(target_norm, 0) + 1
-        assigned_ok = True
-    elif slot_info["forced_left"] > 0:
-        slot_info["forced_left"] -= 1
-        used_forced_by_norm[target_norm] = used_forced_by_norm.get(target_norm, 0) + 1
-        assigned_ok = True
+    if is_forced:
+        if slot_info["forced_left"] > 0:
+            slot_info["forced_left"] -= 1
+            used_forced_by_norm[target_norm] = used_forced_by_norm.get(target_norm, 0) + 1
+            assigned_ok = True
+        elif slot_info["vac_left"] > 0:
+            slot_info["vac_left"] -= 1
+            used_vacant_by_norm[target_norm] = used_vacant_by_norm.get(target_norm, 0) + 1
+            assigned_ok = True
+        elif slot_info["freed_vac"] > 0:
+            slot_info["freed_vac"] -= 1
+            used_freed_by_norm[target_norm] = used_freed_by_norm.get(target_norm, 0) + 1
+            assigned_ok = True
+    else:
+        if slot_info["vac_left"] > 0:
+            slot_info["vac_left"] -= 1
+            used_vacant_by_norm[target_norm] = used_vacant_by_norm.get(target_norm, 0) + 1
+            assigned_ok = True
+        elif slot_info["freed_vac"] > 0:
+            slot_info["freed_vac"] -= 1
+            used_freed_by_norm[target_norm] = used_freed_by_norm.get(target_norm, 0) + 1
+            assigned_ok = True
+        elif slot_info["forced_left"] > 0:
+            slot_info["forced_left"] -= 1
+            used_forced_by_norm[target_norm] = used_forced_by_norm.get(target_norm, 0) + 1
+            assigned_ok = True
 
     if assigned_ok and curr_norm in inst_pool:
         inst_pool[curr_norm]["freed_vac"] += 1
@@ -584,10 +609,11 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
         col_decision = find_col(df_emp, ["القرار", "الملاحظة"], None)
 
         summary["total_emp"] = len(df_emp)
+
+        # الفرز حسب معيار الترتيب فقط (من الأعلى إلى الأدنى)
         df_emp = sort_by_criterion_only(df_emp, col_criterion).astype(object)
 
         inst_pool: dict[str, dict] = {}
-        inst_order: list[str] = []
         has_inst_map = False
 
         if inst_key is not None:
@@ -615,21 +641,24 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                         "pot_left": pot_n,
                         "freed_vac": 0,
                     }
-                    inst_order.append(inorm)
                 has_inst_map = len(inst_pool) > 0
 
         n_rows = len(df_emp)
         final_granted_col: list[str] = [""] * n_rows
         moved_flags: list[bool] = [False] * n_rows
-        deferred_forced_indices: list[int] = []
+        deferred_forced_count = 0
 
+        # المرور يتم حصراً حسب ترتيب معيار الترتيب من الأعلى إلى الأدنى
         for idx, (_, row) in enumerate(df_emp.iterrows()):
             curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
             curr_norm = (
                 match_existing_institution(curr_inst, inst_pool) if has_inst_map else norm_key(curr_inst)
             ) or norm_key(curr_inst)
             post_t = row[col_post_type] if col_post_type else ""
+            forced_emp = is_forced_post(post_t)
+            pot_vac_emp = is_potential_vacancy_post(post_t)
 
+            # جمع الخيارات (1 إلى 5) بالترتيب
             valid_wishes: list[str] = []
             for c_col in choice_cols[:5]:
                 w_raw = clean_str(row[c_col])
@@ -644,99 +673,54 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                     if wn and wn not in valid_wishes:
                         valid_wishes.append(wn)
 
-            explicit_stay_wish = bool(curr_norm and curr_norm in valid_wishes)
-            selected_transfer_norm = None
+            selected_norm = None
+            requested_own_post = False
 
             for w_norm in valid_wishes:
+                # إذا طلب الموظف منصبه الحالي (سواء كان محتمل الشغور أو غيره)
                 if curr_norm and w_norm == curr_norm:
-                    continue
-                if has_inst_map and try_assign_slot(
-                    w_norm,
-                    curr_norm,
-                    post_t,
-                    inst_pool,
-                    used_vacant_by_norm,
-                    used_freed_by_norm,
-                    used_forced_by_norm,
-                ):
-                    selected_transfer_norm = w_norm
-                    break
-
-            if selected_transfer_norm:
-                final_granted_col[idx] = inst_pool[selected_transfer_norm]["name"]
-                moved_flags[idx] = True
-            else:
-                if is_forced_post(post_t):
-                    deferred_forced_indices.append(idx)
-                else:
+                    requested_own_post = True
                     stay_name = inst_pool[curr_norm]["name"] if curr_norm in inst_pool else curr_inst
                     final_granted_col[idx] = stay_name if stay_name else curr_inst
                     moved_flags[idx] = False
-                    if explicit_stay_wish and curr_norm in inst_pool and is_potential_vacancy_post(post_t):
+                    if curr_norm in inst_pool and pot_vac_emp:
                         inst_pool[curr_norm]["pot_left"] = max(
                             0, inst_pool[curr_norm]["pot_left"] - 1
                         )
+                    break
 
-        summary["deferred_forced"] = len(deferred_forced_indices)
-
-        for idx in deferred_forced_indices:
-            row = df_emp.iloc[idx]
-            curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
-            curr_norm = (
-                match_existing_institution(curr_inst, inst_pool) if has_inst_map else norm_key(curr_inst)
-            ) or norm_key(curr_inst)
-            post_t = row[col_post_type] if col_post_type else ""
-
-            valid_wishes: list[str] = []
-            for c_col in choice_cols[:5]:
-                w_raw = clean_str(row[c_col])
-                if not w_raw:
-                    continue
-                if has_inst_map:
-                    matched_norm = match_existing_institution(w_raw, inst_pool)
-                    if matched_norm and matched_norm not in valid_wishes:
-                        valid_wishes.append(matched_norm)
-
-            selected_second_norm = None
-
-            for w_norm in valid_wishes:
-                if curr_norm and w_norm == curr_norm:
-                    continue
-                if has_inst_map and try_assign_slot(
+                if has_inst_map and try_assign_target_slot(
                     w_norm,
                     curr_norm,
                     post_t,
+                    forced_emp,
                     inst_pool,
                     used_vacant_by_norm,
                     used_freed_by_norm,
                     used_forced_by_norm,
                 ):
-                    selected_second_norm = w_norm
+                    selected_norm = w_norm
                     break
 
-            if not selected_second_norm and has_inst_map:
-                for cand_norm in inst_order:
-                    if curr_norm and cand_norm == curr_norm:
-                        continue
-                    if try_assign_slot(
-                        cand_norm,
-                        curr_norm,
-                        post_t,
-                        inst_pool,
-                        used_vacant_by_norm,
-                        used_freed_by_norm,
-                        used_forced_by_norm,
-                    ):
-                        selected_second_norm = cand_norm
-                        break
-
-            if selected_second_norm:
-                final_granted_col[idx] = inst_pool[selected_second_norm]["name"]
+            if selected_norm:
+                final_granted_col[idx] = inst_pool[selected_norm]["name"]
                 moved_flags[idx] = True
+            elif requested_own_post:
+                # تم ضبط النتيجة والبقاء في منصبه أعلاه
+                pass
             else:
-                stay_name = inst_pool[curr_norm]["name"] if curr_norm in inst_pool else curr_inst
-                final_granted_col[idx] = stay_name if stay_name else curr_inst
-                moved_flags[idx] = False
+                if forced_emp:
+                    # الموظف المجبر: إذا لم تتبقَّ مناصب في رغباته (1-5) لا يُمنح مؤسسة أخرى ويكتب "يؤجل"
+                    final_granted_col[idx] = "يؤجل"
+                    moved_flags[idx] = False
+                    deferred_forced_count += 1
+                else:
+                    # الموظف العادي أو محتمل الشغور: منصبه محصّن ويبقى في مؤسسته الحالية
+                    stay_name = inst_pool[curr_norm]["name"] if curr_norm in inst_pool else curr_inst
+                    final_granted_col[idx] = stay_name if stay_name else curr_inst
+                    moved_flags[idx] = False
+
+        summary["deferred_forced"] = deferred_forced_count
 
         if col_granted_inst and len(final_granted_col) == len(df_emp):
             df_emp[col_granted_inst] = pd.Series(final_granted_col, index=df_emp.index, dtype=object)
@@ -746,10 +730,12 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
         for seq_idx, ((_, row), has_moved) in enumerate(zip(df_emp.iterrows(), moved_flags)):
             emp_id = clean_str(row[col_num]) if col_num else ""
             full_name = " ".join(
-                p for p in [
+                p
+                for p in [
                     clean_str(row[col_fname]) if col_fname else "",
                     clean_str(row[col_lname]) if col_lname else "",
-                ] if p
+                ]
+                if p
             ).strip()
             if not full_name and col_lname:
                 full_name = clean_str(row[col_lname])
@@ -768,12 +754,20 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
             curr_norm = (
                 match_existing_institution(curr_inst, inst_pool) if has_inst_map else norm_key(curr_inst)
             ) or norm_key(curr_inst)
+
+            is_deferred = norm_key(granted_inst) == "يؤجل"
             granted_norm = (
-                match_existing_institution(granted_inst, inst_pool) if has_inst_map else norm_key(granted_inst)
-            ) or norm_key(granted_inst)
+                None
+                if is_deferred
+                else (
+                    (match_existing_institution(granted_inst, inst_pool) if has_inst_map else norm_key(granted_inst))
+                    or norm_key(granted_inst)
+                )
+            )
 
             actually_moved = bool(
                 has_moved
+                and not is_deferred
                 and curr_norm
                 and granted_norm
                 and curr_norm != granted_norm
@@ -791,44 +785,51 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                 if actually_moved:
                     status_curr = "مغادر / محوّل"
                     relation_info = f"الوجهة: {granted_inst}"
+                elif is_deferred:
+                    status_curr = "مؤجّل"
+                    relation_info = "لم تتبقَّ رغبات متاحة (يؤجل)"
                 else:
                     status_curr = "مثبّت / مستقر"
                     relation_info = "في منصبه الأصلي"
 
-                reports_rows.append({
-                    "المؤسسة": curr_inst,
-                    "_inst_norm": curr_norm,
-                    "_c_grp": c_key[0],
-                    "_c_val": c_key[1],
-                    "_seq": seq_idx,
-                    "الرقم": emp_id,
-                    "الموظف": full_name,
-                    "معيار الترتيب": crit_val,
-                    "المجموع": total_val,
-                    "السن": age_val,
-                    "تاريخ الميلاد": birth_val,
-                    "الصفة في المؤسسة": status_curr,
-                    "الوجهة / المصدر": relation_info,
-                    "القرار": decision,
-                })
+                reports_rows.append(
+                    {
+                        "المؤسسة": curr_inst,
+                        "_inst_norm": curr_norm,
+                        "_c_grp": c_key[0],
+                        "_c_val": c_key[1],
+                        "_seq": seq_idx,
+                        "الرقم": emp_id,
+                        "الموظف": full_name,
+                        "معيار الترتيب": crit_val,
+                        "المجموع": total_val,
+                        "السن": age_val,
+                        "تاريخ الميلاد": birth_val,
+                        "الصفة في المؤسسة": status_curr,
+                        "الوجهة / المصدر": relation_info,
+                        "القرار": decision,
+                    }
+                )
 
             if actually_moved and granted_inst:
-                reports_rows.append({
-                    "المؤسسة": granted_inst,
-                    "_inst_norm": granted_norm,
-                    "_c_grp": c_key[0],
-                    "_c_val": c_key[1],
-                    "_seq": seq_idx,
-                    "الرقم": emp_id,
-                    "الموظف": full_name,
-                    "معيار الترتيب": crit_val,
-                    "المجموع": total_val,
-                    "السن": age_val,
-                    "تاريخ الميلاد": birth_val,
-                    "الصفة في المؤسسة": "محوّل إليها حديثاً",
-                    "الوجهة / المصدر": f"قادم من: {curr_inst}",
-                    "القرار": decision,
-                })
+                reports_rows.append(
+                    {
+                        "المؤسسة": granted_inst,
+                        "_inst_norm": granted_norm,
+                        "_c_grp": c_key[0],
+                        "_c_val": c_key[1],
+                        "_seq": seq_idx,
+                        "الرقم": emp_id,
+                        "الموظف": full_name,
+                        "معيار الترتيب": crit_val,
+                        "المجموع": total_val,
+                        "السن": age_val,
+                        "تاريخ الميلاد": birth_val,
+                        "الصفة في المؤسسة": "محوّل إليها حديثاً",
+                        "الوجهة / المصدر": f"قادم من: {curr_inst}",
+                        "القرار": decision,
+                    }
+                )
 
         if inst_key is not None:
             df_inst = updated[inst_key].copy().astype(object)
@@ -841,7 +842,9 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
 
             combined_col_name = "مجموع العمودين الأخيرين"
             if combined_col_name not in df_inst.columns:
-                df_inst[combined_col_name] = pd.Series([0] * len(df_inst), index=df_inst.index, dtype=object)
+                df_inst[combined_col_name] = pd.Series(
+                    [0] * len(df_inst), index=df_inst.index, dtype=object
+                )
 
             if col_inst_name:
                 for idx, i_row in df_inst.iterrows():
@@ -857,7 +860,9 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                     used_forced = int(used_forced_by_norm.get(i_norm, 0))
 
                     vac_init = int(max(0.0, to_num(i_row[col_vacant]) if col_vacant else 0.0))
-                    forced_init = int(max(0.0, to_num(i_row[col_forced_or_res]) if col_forced_or_res else 0.0))
+                    forced_init = int(
+                        max(0.0, to_num(i_row[col_forced_or_res]) if col_forced_or_res else 0.0)
+                    )
                     pot_init = int(max(0.0, to_num(i_row[col_pot_vac]) if col_pot_vac else 0.0))
 
                     vac_updated = int(max(0, vac_init - used_vac + out_cnt - used_freed))
@@ -915,7 +920,10 @@ if uploaded_file is not None:
             if norm_key(name) == "النتائج":
                 continue
             df_s = sanitize_df_display(pd.read_excel(excel_file, sheet_name=name))
-            if any(w in norm_key(name) for w in ["موظف", "موظفون", "العاملون", "الاساتذه", "الأساتذة"]):
+            if any(
+                w in norm_key(name)
+                for w in ["موظف", "موظفون", "العاملون", "الاساتذه", "الأساتذة"]
+            ):
                 df_s = filter_non_empty_employees(df_s)
             loaded_sheets[name] = sanitize_df_display(df_s)
 
@@ -937,7 +945,7 @@ if uploaded_file is not None:
         sm = st.session_state.last_summary
         st.success(
             f"تم تشغيل الحركة — إجمالي الموظفين: {sm['total_emp']} | "
-            f"المنتقلون: {sm['moved_emp']} | المجبَرون المرحّلون للدورة الثانية: {sm['deferred_forced']}"
+            f"المنتقلون: {sm['moved_emp']} | المجبرون المؤجّلون: {sm['deferred_forced']}"
         )
 
     sheet_names = list(st.session_state.sheets_data.keys())
