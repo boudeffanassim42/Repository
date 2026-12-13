@@ -211,6 +211,7 @@ with st.sidebar:
         st.session_state.pop("sheets_data", None)
         st.session_state.pop("reports_df", None)
         st.session_state.pop("loaded_file_id", None)
+        st.session_state.pop("run_info", None)
         st.rerun()
 
 render_styled_header()
@@ -220,6 +221,8 @@ def clean_str(val) -> str:
     if pd.isna(val):
         return ""
     s = str(val).strip()
+    if s.lower() in ("none", "nan", "nat"):
+        return ""
     s = re.sub(r"\s+", " ", s)
     return s
 
@@ -259,15 +262,85 @@ def find_col(
 
 
 def to_num(val) -> float:
-    num = pd.to_numeric(val, errors="coerce")
+    if pd.isna(val):
+        return 0.0
+    s = str(val).strip().replace(",", ".")
+    s = re.sub(r"[^\d.\-]", "", s)
+    num = pd.to_numeric(s, errors="coerce")
     return 0.0 if pd.isna(num) else float(num)
+
+
+def parse_total_score(val) -> tuple[int, float]:
+    """استخراج قيمة المجموع للفرز من الأعلى إلى الأدنى"""
+    s = clean_str(val)
+    if not s:
+        return (1, 0.0)
+    s_clean = s.replace(",", ".")
+    match = re.search(r"-?\d+(?:\.\d+)?", s_clean)
+    if not match:
+        return (1, 0.0)
+    num = pd.to_numeric(match.group(0), errors="coerce")
+    if pd.isna(num):
+        return (1, 0.0)
+    return (0, -float(num))
+
+
+def parse_birth_key(val) -> tuple[int, float]:
+    """استخراج تاريخ الميلاد لتقديم الأكبر سناً عند التساوي في المجموع"""
+    if pd.isna(val):
+        return (1, float("inf"))
+    s = clean_str(val)
+    if not s:
+        return (1, float("inf"))
+    dt = pd.to_datetime(val, errors="coerce", dayfirst=True)
+    if pd.isna(dt):
+        dt = pd.to_datetime(s, errors="coerce", dayfirst=True)
+    if pd.isna(dt):
+        return (1, float("inf"))
+    return (0, float(dt.timestamp()))
+
+
+def build_combined_sort_key(total_val, birth_val) -> tuple[int, float, int, float]:
+    """دمج المجموع وتاريخ الميلاد في معيار ترتيب واحد"""
+    t_grp, t_score = parse_total_score(total_val)
+    b_grp, b_ts = parse_birth_key(birth_val)
+    return (t_grp, t_score, b_grp, b_ts)
 
 
 def format_num(val: float) -> int | float:
     return int(val) if float(val).is_integer() else round(float(val), 2)
 
 
-def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
+def sort_by_combined_criterion(
+    df: pd.DataFrame,
+    total_col: str | None,
+    birth_col: str | None,
+) -> pd.DataFrame:
+    if df.empty or (not total_col and not birth_col):
+        return df.copy()
+
+    work = df.copy()
+    keys = work.apply(
+        lambda r: build_combined_sort_key(
+            r[total_col] if total_col and total_col in work.columns else None,
+            r[birth_col] if birth_col and birth_col in work.columns else None,
+        ),
+        axis=1,
+    )
+    work["_c_t_grp"] = keys.apply(lambda x: x[0])
+    work["_c_t_val"] = keys.apply(lambda x: x[1])
+    work["_c_b_grp"] = keys.apply(lambda x: x[2])
+    work["_c_b_ts"] = keys.apply(lambda x: x[3])
+
+    sorted_df = work.sort_values(
+        by=["_c_t_grp", "_c_t_val", "_c_b_grp", "_c_b_ts"],
+        ascending=[True, True, True, True],
+        kind="mergesort",
+    ).drop(columns=["_c_t_grp", "_c_t_val", "_c_b_grp", "_c_b_ts"]).reset_index(drop=True)
+    return sorted_df
+
+
+def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
     updated = {k: v.copy() for k, v in sheets_dict.items() if norm_key(k) != "النتائج"}
 
     emp_key = next((k for k in updated if "موظف" in norm_key(k)), None)
@@ -276,6 +349,16 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
     reports_rows = []
     outgoing_by_norm = {}
     incoming_by_norm = {}
+
+    info = {
+        "curr_col": None,
+        "granted_col": None,
+        "total_col": None,
+        "birth_col": None,
+        "filled_granted": 0,
+        "moved": 0,
+        "stable": 0,
+    }
 
     if emp_key is not None:
         df_emp = updated[emp_key].copy()
@@ -288,15 +371,33 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             ["المؤسسة الحالية", "المؤسسه الحاليه", "الحالية"],
             4,
         )
+        col_birth = find_col(
+            df_emp,
+            ["تاريخ الميلاد", "تاريخ الازدياد", "الميلاد", "الازدياد"],
+            None,
+        )
+        col_total_score = find_col(
+            df_emp,
+            ["المجموع", "مجموع", "النقاط", "نقطة"],
+            None,
+        )
         col_granted_inst = find_col(
             df_emp,
             ["المؤسسة الممنوحة", "المؤسسه الممنوحه", "الممنوحة"],
-            14,
+            None,
             exclude_cols={col_curr_inst} if col_curr_inst else set(),
         )
-        col_decision = find_col(df_emp, ["القرار", "الملاحظة"], 15)
+        col_decision = find_col(df_emp, ["القرار", "الملاحظة"], None)
 
-        for _, row in df_emp.iterrows():
+        df_emp = sort_by_combined_criterion(df_emp, col_total_score, col_birth)
+        updated[emp_key] = df_emp
+
+        info["curr_col"] = str(col_curr_inst)
+        info["granted_col"] = str(col_granted_inst)
+        info["total_col"] = str(col_total_score) if col_total_score else "غير محدد"
+        info["birth_col"] = str(col_birth) if col_birth else "غير محدد"
+
+        for seq_idx, (_, row) in enumerate(df_emp.iterrows()):
             emp_id = clean_str(row[col_num]) if col_num else ""
             full_name = " ".join(
                 p for p in [
@@ -310,23 +411,34 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
             granted_inst = clean_str(row[col_granted_inst]) if col_granted_inst else ""
             decision = clean_str(row[col_decision]) if col_decision else ""
+            total_val = clean_str(row[col_total_score]) if col_total_score else ""
+            birth_val = clean_str(row[col_birth]) if col_birth else ""
 
             if not curr_inst and not granted_inst and not full_name:
                 continue
 
+            if granted_inst:
+                info["filled_granted"] += 1
+
             curr_norm = norm_key(curr_inst)
             granted_norm = norm_key(granted_inst)
 
-            left_curr = bool(curr_norm and granted_norm and curr_norm != granted_norm)
-            arrived_granted = bool(granted_norm and curr_norm and granted_norm != curr_norm)
+            has_moved = bool(curr_norm and granted_norm and curr_norm != granted_norm)
 
-            if left_curr:
+            if has_moved:
+                info["moved"] += 1
                 outgoing_by_norm[curr_norm] = outgoing_by_norm.get(curr_norm, 0) + 1
-            if arrived_granted:
                 incoming_by_norm[granted_norm] = incoming_by_norm.get(granted_norm, 0) + 1
+            elif curr_norm:
+                info["stable"] += 1
+
+            comb_key = build_combined_sort_key(
+                row[col_total_score] if col_total_score else None,
+                row[col_birth] if col_birth else None,
+            )
 
             if curr_inst:
-                if left_curr:
+                if has_moved:
                     status_curr = "مغادر / محوّل"
                     relation_info = f"الوجهة: {granted_inst}"
                 else:
@@ -336,19 +448,33 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                 reports_rows.append({
                     "المؤسسة": curr_inst,
                     "_inst_norm": curr_norm,
+                    "_c_t_grp": comb_key[0],
+                    "_c_t_val": comb_key[1],
+                    "_c_b_grp": comb_key[2],
+                    "_c_b_ts": comb_key[3],
+                    "_seq": seq_idx,
                     "رقم": emp_id,
                     "الموظف": full_name,
+                    "المجموع": total_val,
+                    "تاريخ الميلاد": birth_val,
                     "الصفة في المؤسسة": status_curr,
                     "الوجهة / المصدر": relation_info,
                     "القرار": decision,
                 })
 
-            if arrived_granted:
+            if has_moved and granted_inst:
                 reports_rows.append({
                     "المؤسسة": granted_inst,
                     "_inst_norm": granted_norm,
+                    "_c_t_grp": comb_key[0],
+                    "_c_t_val": comb_key[1],
+                    "_c_b_grp": comb_key[2],
+                    "_c_b_ts": comb_key[3],
+                    "_seq": seq_idx,
                     "رقم": emp_id,
                     "الموظف": full_name,
+                    "المجموع": total_val,
+                    "تاريخ الميلاد": birth_val,
                     "الصفة في المؤسسة": "محوّل إليها حديثاً",
                     "الوجهة / المصدر": f"قادم من: {curr_inst}",
                     "القرار": decision,
@@ -400,7 +526,14 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             updated[inst_key] = df_inst
 
     df_reports = pd.DataFrame(reports_rows)
-    return updated, df_reports
+    if not df_reports.empty:
+        df_reports = df_reports.sort_values(
+            by=["_c_t_grp", "_c_t_val", "_c_b_grp", "_c_b_ts", "_seq"],
+            ascending=[True, True, True, True, True],
+            kind="mergesort",
+        ).reset_index(drop=True)
+
+    return updated, df_reports, info
 
 
 uploaded_file = st.file_uploader(
@@ -420,13 +553,19 @@ if uploaded_file is not None:
             if norm_key(name) != "النتائج"
         }
         st.session_state.reports_df = pd.DataFrame()
+        st.session_state.run_info = {}
         st.session_state.loaded_file_id = file_id
 
     if st.button("تشغيل الحركة", type="primary"):
-        updated_sheets, df_rep = run_movement(st.session_state.sheets_data)
+        updated_sheets, df_rep, r_info = run_movement(st.session_state.sheets_data)
         st.session_state.sheets_data = updated_sheets
         st.session_state.reports_df = df_rep
-        st.success("تم تشغيل الحركة وتحديث جدول المؤسسات وتوليد التقارير بنجاح.")
+        st.session_state.run_info = r_info
+        st.success(
+            f"تم تشغيل الحركة والترتيب المدمج — المحوّلون: {r_info.get('moved', 0)} | المثبّتون: {r_info.get('stable', 0)} | "
+            f"المجموع: ({r_info.get('total_col')}) + تاريخ الميلاد: ({r_info.get('birth_col')}) | "
+            f"صفوف الممنوحة المملوءة: {r_info.get('filled_granted', 0)}"
+        )
 
     sheet_names = list(st.session_state.sheets_data.keys())
     has_reports = not st.session_state.reports_df.empty
@@ -468,7 +607,10 @@ if uploaded_file is not None:
             m3.metric("المغادرون / المحوّلون", outgoing_count)
             m4.metric("المحوّلون إليها حديثاً", incoming_count)
 
-            view_df = scoped_df.drop(columns=["_inst_norm"], errors="ignore")
+            view_df = scoped_df.drop(
+                columns=["_inst_norm", "_c_t_grp", "_c_t_val", "_c_b_grp", "_c_b_ts", "_seq"],
+                errors="ignore",
+            )
             st.dataframe(view_df, use_container_width=True)
 
     output = io.BytesIO()
@@ -476,7 +618,10 @@ if uploaded_file is not None:
         for name, df_item in st.session_state.sheets_data.items():
             df_item.to_excel(writer, sheet_name=name[:31], index=False)
         if has_reports:
-            export_rep = st.session_state.reports_df.drop(columns=["_inst_norm"], errors="ignore")
+            export_rep = st.session_state.reports_df.drop(
+                columns=["_inst_norm", "_c_t_grp", "_c_t_val", "_c_b_grp", "_c_b_ts", "_seq"],
+                errors="ignore",
+            )
             export_rep.to_excel(writer, sheet_name="تقارير_المؤسسات", index=False)
     output.seek(0)
 
