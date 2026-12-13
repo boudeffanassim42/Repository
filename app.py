@@ -225,13 +225,23 @@ render_styled_header()
 
 
 def clean_str(val) -> str:
-    if pd.isna(val):
+    if val is None or pd.isna(val):
         return ""
     s = str(val).strip()
-    if s.lower() in ("none", "nan", "nat"):
+    if s.lower() in ("none", "nan", "nat", "<na>"):
         return ""
     s = re.sub(r"\s+", " ", s)
     return s
+
+
+def sanitize_df_display(df: pd.DataFrame) -> pd.DataFrame:
+    """إزالة كلمة None وأي قيم فارغة شبيهة بـ NaN/NaT من جميع خلايا الجدول"""
+    cleaned = df.copy()
+    for col in cleaned.columns:
+        cleaned[col] = cleaned[col].apply(
+            lambda v: "" if (v is None or pd.isna(v) or str(v).strip().lower() in ("none", "nan", "nat", "<na>")) else v
+        )
+    return cleaned
 
 
 def norm_key(val: str) -> str:
@@ -314,10 +324,10 @@ def find_choice_cols(
 
 
 def to_num(val) -> float:
-    if pd.isna(val):
+    if val is None or pd.isna(val):
         return 0.0
     s = str(val).strip().replace(",", ".")
-    if s.lower() in ("none", "nan", "nat", ""):
+    if s.lower() in ("none", "nan", "nat", "<na>", ""):
         return 0.0
     s = re.sub(r"[^\d.\-]", "", s)
     num = pd.to_numeric(s, errors="coerce")
@@ -361,6 +371,24 @@ def sort_by_criterion_only(
         kind="mergesort",
     ).drop(columns=["_c_grp", "_c_val"]).reset_index(drop=True)
     return sorted_df
+
+
+def filter_non_empty_employees(df: pd.DataFrame) -> pd.DataFrame:
+    """حذف الأسطر الفارغة وحصر الجدول بالموظفين الفعليين فقط"""
+    if df.empty:
+        return df.copy()
+
+    col_fname = find_col(df, ["اللقب"], None)
+    col_lname = find_col(df, ["الاسم"], None)
+    col_curr_inst = find_col(df, ["المؤسسة الحالية", "المؤسسه الحاليه", "الحالية"], None)
+
+    id_cols = [c for c in [col_fname, col_lname, col_curr_inst] if c and c in df.columns]
+    if id_cols:
+        mask = df.apply(lambda r: any(clean_str(r[c]) != "" for c in id_cols), axis=1)
+        return df[mask].copy().reset_index(drop=True)
+
+    mask = df.apply(lambda r: any(clean_str(r[c]) != "" for c in df.columns), axis=1)
+    return df[mask].copy().reset_index(drop=True)
 
 
 def is_potential_vacancy_post(val) -> bool:
@@ -443,11 +471,39 @@ def try_assign_slot(
     return assigned_ok
 
 
-def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
-    updated = {k: v.copy() for k, v in sheets_dict.items() if norm_key(k) != "النتائج"}
+def detect_inst_sheet_key(updated: dict, emp_key: str | None) -> str | None:
+    """تحديد ورقة المؤسسات بدعم مختلف الصيغ مع احتياط آمن"""
+    for k in updated:
+        if k == emp_key:
+            continue
+        nk = norm_key(k)
+        if any(w in nk for w in ["موسس", "مؤسس", "موسسات", "مؤسسات", "مقرات", "مقر"]):
+            return k
 
-    emp_key = next((k for k in updated if "موظف" in norm_key(k)), None)
-    inst_key = next((k for k in updated if "مؤسس" in norm_key(k)), None)
+    for k, df_s in updated.items():
+        if k == emp_key:
+            continue
+        if not df_s.empty and find_col(df_s, ["المؤسسة", "المؤسسه"], None) is not None:
+            return k
+
+    return None
+
+
+def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
+    updated = {k: sanitize_df_display(v) for k, v in sheets_dict.items() if norm_key(k) != "النتائج"}
+
+    emp_key = next(
+        (
+            k
+            for k in updated
+            if any(w in norm_key(k) for w in ["موظف", "موظفون", "العاملون", "الاساتذه", "الأساتذة"])
+        ),
+        None,
+    )
+    if emp_key is None and updated:
+        emp_key = next(iter(updated.keys()))
+
+    inst_key = detect_inst_sheet_key(updated, emp_key)
 
     reports_rows = []
     outgoing_by_norm: dict[str, int] = {}
@@ -465,67 +521,56 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
     }
 
     if emp_key is not None:
-        raw_emp = updated[emp_key].copy()
+        df_emp = filter_non_empty_employees(updated[emp_key])
 
-        col_num = find_col(raw_emp, ["الرقم", "رقم"], 0)
-        col_fname = find_col(raw_emp, ["اللقب"], 1)
-        col_lname = find_col(raw_emp, ["الاسم"], 2)
-        col_post_type = find_col(raw_emp, ["نوع المنصب", "المنصب", "الصفة"], 3)
+        col_num = find_col(df_emp, ["الرقم", "رقم"], 0)
+        col_fname = find_col(df_emp, ["اللقب"], 1)
+        col_lname = find_col(df_emp, ["الاسم"], 2)
+        col_post_type = find_col(df_emp, ["نوع المنصب", "المنصب", "الصفة"], 3)
         col_curr_inst = find_col(
-            raw_emp,
+            df_emp,
             ["المؤسسة الحالية", "المؤسسه الحاليه", "الحالية"],
             4,
         )
         col_birth = find_col(
-            raw_emp,
+            df_emp,
             ["تاريخ الميلاد", "تاريخ الازدياد", "الميلاد", "الازدياد"],
             5,
         )
         col_total_score = find_col(
-            raw_emp,
+            df_emp,
             ["المجموع", "مجموع", "النقاط", "نقطة"],
             6,
         )
         col_age = find_col(
-            raw_emp,
+            df_emp,
             ["السن", "العمر"],
             7,
         )
         col_criterion = find_col(
-            raw_emp,
+            df_emp,
             ["معيار الترتيب", "معيار"],
             None,
         )
         col_granted_inst = find_col(
-            raw_emp,
+            df_emp,
             ["المؤسسة الممنوحة", "المؤسسه الممنوحه", "الممنوحة"],
             None,
             exclude_cols={col_curr_inst} if col_curr_inst else set(),
         )
         if col_granted_inst is None:
             col_granted_inst = "المؤسسة الممنوحة"
-            if col_granted_inst not in raw_emp.columns:
-                raw_emp[col_granted_inst] = ""
+            if col_granted_inst not in df_emp.columns:
+                df_emp[col_granted_inst] = ""
 
         choice_cols = find_choice_cols(
-            raw_emp,
+            df_emp,
             exclude_cols={c for c in [col_curr_inst, col_granted_inst] if c},
             max_choices=5,
         )
-        col_decision = find_col(raw_emp, ["القرار", "الملاحظة"], None)
+        col_decision = find_col(df_emp, ["القرار", "الملاحظة"], None)
 
-        valid_mask = raw_emp.apply(
-            lambda r: any(
-                clean_str(r[c]) != ""
-                for c in [col_fname, col_lname, col_curr_inst, col_criterion, col_total_score]
-                + choice_cols
-                if c and c in raw_emp.columns
-            ),
-            axis=1,
-        )
-        df_emp = raw_emp[valid_mask].copy().reset_index(drop=True)
         summary["total_emp"] = len(df_emp)
-
         df_emp = sort_by_criterion_only(df_emp, col_criterion)
 
         inst_pool: dict[str, dict] = {}
@@ -683,7 +728,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
         if col_granted_inst and len(final_granted_col) == len(df_emp):
             df_emp[col_granted_inst] = final_granted_col
 
-        updated[emp_key] = df_emp
+        updated[emp_key] = sanitize_df_display(df_emp)
 
         for seq_idx, ((_, row), has_moved) in enumerate(zip(df_emp.iterrows(), moved_flags)):
             emp_id = clean_str(row[col_num]) if col_num else ""
@@ -827,7 +872,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                         val_b = to_num(df_inst.at[idx, last_col])
                         df_inst.at[idx, combined_col_name] = format_num(val_a + val_b)
 
-            updated[inst_key] = df_inst
+            updated[inst_key] = sanitize_df_display(df_inst)
 
     df_reports = pd.DataFrame(reports_rows)
     if not df_reports.empty:
@@ -836,6 +881,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
             ascending=[True, True, True],
             kind="mergesort",
         ).reset_index(drop=True)
+        df_reports = sanitize_df_display(df_reports)
 
     return updated, df_reports, summary
 
@@ -851,11 +897,16 @@ if uploaded_file is not None:
 
     if st.session_state.get("loaded_file_id") != file_id:
         excel_file = pd.ExcelFile(uploaded_file)
-        st.session_state.sheets_data = {
-            name: pd.read_excel(excel_file, sheet_name=name)
-            for name in excel_file.sheet_names
-            if norm_key(name) != "النتائج"
-        }
+        loaded_sheets = {}
+        for name in excel_file.sheet_names:
+            if norm_key(name) == "النتائج":
+                continue
+            df_s = sanitize_df_display(pd.read_excel(excel_file, sheet_name=name))
+            if any(w in norm_key(name) for w in ["موظف", "موظفون", "العاملون", "الاساتذه", "الأساتذة"]):
+                df_s = filter_non_empty_employees(df_s)
+            loaded_sheets[name] = df_s
+
+        st.session_state.sheets_data = loaded_sheets
         st.session_state.reports_df = pd.DataFrame()
         st.session_state.last_summary = None
         st.session_state.run_count = 0
@@ -872,11 +923,12 @@ if uploaded_file is not None:
     if st.session_state.last_summary:
         sm = st.session_state.last_summary
         if not sm["inst_found"]:
-            st.warning("لم يتم العثور على ورقة باسم يتضمن «مؤسس» في ملف الإكسل.")
-        st.success(
-            f"تم تشغيل الحركة — إجمالي الموظفين: {sm['total_emp']} | "
-            f"المنتقلون: {sm['moved_emp']} | المجبَرون المرحّلون للدورة الثانية: {sm['deferred_forced']}"
-        )
+            st.warning("تنبيه: لم يتم العثور على جدول مؤسسات واضح في الملف، تم الإسناد وفق الأسماء المذكورة.")
+        else:
+            st.success(
+                f"تم تشغيل الحركة — إجمالي الموظفين: {sm['total_emp']} | "
+                f"المنتقلون: {sm['moved_emp']} | المجبَرون المرحّلون للدورة الثانية: {sm['deferred_forced']}"
+            )
 
     sheet_names = list(st.session_state.sheets_data.keys())
     has_reports = not st.session_state.reports_df.empty
@@ -886,20 +938,23 @@ if uploaded_file is not None:
 
     for tab, name in zip(tabs[: len(sheet_names)], sheet_names):
         with tab:
+            df_tab = sanitize_df_display(st.session_state.sheets_data[name])
             edited_df = st.data_editor(
-                st.session_state.sheets_data[name],
+                df_tab,
                 num_rows="dynamic",
                 use_container_width=True,
                 key=f"editor_{file_id}_{name}_{st.session_state.run_count}",
             )
-            st.session_state.sheets_data[name] = edited_df
+            st.session_state.sheets_data[name] = sanitize_df_display(edited_df)
 
     if has_reports:
         with tabs[-1]:
             st.subheader("تقارير المؤسسات الشاملة")
-            df_rep = st.session_state.reports_df.copy()
+            df_rep = sanitize_df_display(st.session_state.reports_df.copy())
 
-            inst_options = ["الكل"] + sorted(df_rep["المؤسسة"].dropna().unique().tolist())
+            inst_options = ["الكل"] + sorted(
+                [x for x in df_rep["المؤسسة"].dropna().unique().tolist() if clean_str(x)]
+            )
             selected_inst = st.selectbox("اختر مؤسسة لعرض تقريرها الكامل", inst_options)
 
             if selected_inst == "الكل":
@@ -918,20 +973,24 @@ if uploaded_file is not None:
             m3.metric("المغادرون / المحوّلون", outgoing_count)
             m4.metric("المحوّلون إليها حديثاً", incoming_count)
 
-            view_df = scoped_df.drop(
-                columns=["_inst_norm", "_c_grp", "_c_val", "_seq"],
-                errors="ignore",
+            view_df = sanitize_df_display(
+                scoped_df.drop(
+                    columns=["_inst_norm", "_c_grp", "_c_val", "_seq"],
+                    errors="ignore",
+                )
             )
             st.dataframe(view_df, use_container_width=True)
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         for name, df_item in st.session_state.sheets_data.items():
-            df_item.to_excel(writer, sheet_name=name[:31], index=False)
+            sanitize_df_display(df_item).to_excel(writer, sheet_name=name[:31], index=False)
         if has_reports:
-            export_rep = st.session_state.reports_df.drop(
-                columns=["_inst_norm", "_c_grp", "_c_val", "_seq"],
-                errors="ignore",
+            export_rep = sanitize_df_display(
+                st.session_state.reports_df.drop(
+                    columns=["_inst_norm", "_c_grp", "_c_val", "_seq"],
+                    errors="ignore",
+                )
             )
             export_rep.to_excel(writer, sheet_name="تقارير_المؤسسات", index=False)
     output.seek(0)
