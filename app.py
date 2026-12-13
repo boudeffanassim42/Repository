@@ -231,7 +231,7 @@ def clean_str(val) -> str:
 
 
 def norm_key(val: str) -> str:
-    """تطبيع النص للمطابقة الذكية دون تغيير النص الأصلي المعروض"""
+    """تطبيع النص للمطابقة الدقيقة دون تغيير النص الأصلي المعروض"""
     s = clean_str(val).lower()
     s = re.sub(r"[\u064b-\u065f\u0670]", "", s)
     s = re.sub(r"[إأآا]", "ا", s)
@@ -379,7 +379,7 @@ def is_potential_vacancy_post(val) -> bool:
 
 
 def match_existing_institution(raw_name: str, inst_pool: dict[str, dict]) -> str | None:
-    """إرجاع المفتاح المطبّع للمؤسسة فقط إذا كانت موجودة فعلياً في خريطة المؤسسات"""
+    """مطابقة مباشرة مع أسماء المؤسسات الموجودة فعلياً في صفحة المؤسسات"""
     wn = norm_key(raw_name)
     if not wn or not inst_pool:
         return None
@@ -472,7 +472,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
             post_t = row[col_post_type] if col_post_type else ""
             if curr_inst and is_potential_vacancy_post(post_t):
-                cnorm = norm_key(curr_inst)
+                cnorm = match_existing_institution(curr_inst, inst_pool) or norm_key(curr_inst)
                 if cnorm not in protected_owner_by_inst:
                     protected_owner_by_inst[cnorm] = idx
 
@@ -481,7 +481,9 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
 
         for idx, row in df_emp.iterrows():
             curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
-            curr_norm = norm_key(curr_inst)
+            curr_norm = (
+                match_existing_institution(curr_inst, inst_pool) if has_inst_map else norm_key(curr_inst)
+            ) or norm_key(curr_inst)
             post_t = row[col_post_type] if col_post_type else ""
             is_curr_protected_owner = (
                 curr_norm in protected_owner_by_inst and protected_owner_by_inst[curr_norm] == idx
@@ -530,7 +532,6 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                 final_granted_col.append(dest_name)
                 moved_flags.append(True)
 
-                # إخلاء/إلقاء منصب المؤسسة الأصلية وإتاحته كشاغر للتنافس عليه
                 if curr_norm in inst_pool:
                     inst_pool[curr_norm]["freed_vac"] += 1
                     if is_curr_protected_owner or is_potential_vacancy_post(post_t):
@@ -571,8 +572,13 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             if not curr_inst and not granted_inst and not full_name:
                 continue
 
-            curr_norm = norm_key(curr_inst)
-            granted_norm = norm_key(granted_inst)
+            curr_norm = (
+                match_existing_institution(curr_inst, inst_pool) if has_inst_map else norm_key(curr_inst)
+            ) or norm_key(curr_inst)
+            granted_norm = (
+                match_existing_institution(granted_inst, inst_pool) if has_inst_map else norm_key(granted_inst)
+            ) or norm_key(granted_inst)
+
             actually_moved = bool(
                 has_moved
                 and curr_norm
