@@ -211,7 +211,6 @@ with st.sidebar:
         st.session_state.pop("sheets_data", None)
         st.session_state.pop("reports_df", None)
         st.session_state.pop("loaded_file_id", None)
-        st.session_state.pop("run_info", None)
         st.rerun()
 
 render_styled_header()
@@ -270,8 +269,11 @@ def to_num(val) -> float:
     return 0.0 if pd.isna(num) else float(num)
 
 
+def format_num(val: float) -> int | float:
+    return int(val) if float(val).is_integer() else round(float(val), 2)
+
+
 def parse_total_score(val) -> tuple[int, float]:
-    """استخراج قيمة المجموع للفرز من الأعلى إلى الأدنى"""
     s = clean_str(val)
     if not s:
         return (1, 0.0)
@@ -286,7 +288,6 @@ def parse_total_score(val) -> tuple[int, float]:
 
 
 def parse_birth_key(val) -> tuple[int, float]:
-    """استخراج تاريخ الميلاد لتقديم الأكبر سناً عند التساوي في المجموع"""
     if pd.isna(val):
         return (1, float("inf"))
     s = clean_str(val)
@@ -301,14 +302,9 @@ def parse_birth_key(val) -> tuple[int, float]:
 
 
 def build_combined_sort_key(total_val, birth_val) -> tuple[int, float, int, float]:
-    """دمج المجموع وتاريخ الميلاد في معيار ترتيب واحد"""
     t_grp, t_score = parse_total_score(total_val)
     b_grp, b_ts = parse_birth_key(birth_val)
     return (t_grp, t_score, b_grp, b_ts)
-
-
-def format_num(val: float) -> int | float:
-    return int(val) if float(val).is_integer() else round(float(val), 2)
 
 
 def sort_by_combined_criterion(
@@ -340,7 +336,17 @@ def sort_by_combined_criterion(
     return sorted_df
 
 
-def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
+def is_forced_post(val) -> bool:
+    n = norm_key(val)
+    return "مجبر" in n or "مجبور" in n
+
+
+def is_potential_vacancy_post(val) -> bool:
+    n = norm_key(val)
+    return "محتمل" in n or "شغور" in n
+
+
+def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
     updated = {k: v.copy() for k, v in sheets_dict.items() if norm_key(k) != "النتائج"}
 
     emp_key = next((k for k in updated if "موظف" in norm_key(k)), None)
@@ -350,22 +356,13 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
     outgoing_by_norm = {}
     incoming_by_norm = {}
 
-    info = {
-        "curr_col": None,
-        "granted_col": None,
-        "total_col": None,
-        "birth_col": None,
-        "filled_granted": 0,
-        "moved": 0,
-        "stable": 0,
-    }
-
     if emp_key is not None:
         df_emp = updated[emp_key].copy()
 
         col_num = find_col(df_emp, ["رقم"], 0)
         col_fname = find_col(df_emp, ["اللقب"], 1)
         col_lname = find_col(df_emp, ["الاسم"], 2)
+        col_post_type = find_col(df_emp, ["نوع المنصب", "المنصب", "الصفة"], None)
         col_curr_inst = find_col(
             df_emp,
             ["المؤسسة الحالية", "المؤسسه الحاليه", "الحالية"],
@@ -381,6 +378,12 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
             ["المجموع", "مجموع", "النقاط", "نقطة"],
             None,
         )
+        col_wish_inst = find_col(
+            df_emp,
+            ["الرغبة", "الرغبه", "المؤسسة المطلوبة", "المطلوبة", "الوجهة"],
+            None,
+            exclude_cols={col_curr_inst} if col_curr_inst else set(),
+        )
         col_granted_inst = find_col(
             df_emp,
             ["المؤسسة الممنوحة", "المؤسسه الممنوحه", "الممنوحة"],
@@ -390,14 +393,120 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
         col_decision = find_col(df_emp, ["القرار", "الملاحظة"], None)
 
         df_emp = sort_by_combined_criterion(df_emp, col_total_score, col_birth)
+
+        # تجهيز مناصب المؤسسات: الشاغر + المجبر متاحان، ومحتمل الشغور محمي لصاحبه إلا إذا لُبّيت رغبته
+        inst_pool: dict[str, dict] = {}
+        inst_order: list[str] = []
+
+        if inst_key is not None:
+            df_inst_init = updated[inst_key].copy()
+            col_inst_name_i = find_col(df_inst_init, ["المؤسسة", "المؤسسه"], 0)
+            col_vac_i = find_col(df_inst_init, ["شاغر"], 1)
+            col_forced_i = find_col(df_inst_init, ["مجبر", "مجبور", "محجوز"], 2)
+            col_pot_vac_i = find_col(df_inst_init, ["محتمل الشغور", "محتمل"], 3)
+
+            if col_inst_name_i:
+                for _, i_row in df_inst_init.iterrows():
+                    iname = clean_str(i_row[col_inst_name_i])
+                    if not iname:
+                        continue
+                    inorm = norm_key(iname)
+                    vac_n = int(max(0.0, to_num(i_row[col_vac_i]) if col_vac_i else 0.0))
+                    forced_n = int(max(0.0, to_num(i_row[col_forced_i]) if col_forced_i else 0.0))
+                    pot_n = int(max(0.0, to_num(i_row[col_pot_vac_i]) if col_pot_vac_i else 0.0))
+
+                    # الشاغر والمجبر متاحان مباشرة لكل المشتركين
+                    open_slots = vac_n + forced_n
+                    inst_pool[inorm] = {
+                        "name": iname,
+                        "norm": inorm,
+                        "open_slots": open_slots,
+                        "protected_slots": pot_n,
+                        "assigned_in": 0,
+                        "freed_out": 0,
+                    }
+                    inst_order.append(inorm)
+
+        # تحديد الموظفين أصحاب المناصب المحمية (محتمل الشغور) في مؤسساتهم الحالية
+        protected_owner_by_inst: dict[str, int] = {}
+        for idx, row in df_emp.iterrows():
+            curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
+            post_t = row[col_post_type] if col_post_type else ""
+            if curr_inst and is_potential_vacancy_post(post_t):
+                cnorm = norm_key(curr_inst)
+                if cnorm not in protected_owner_by_inst:
+                    protected_owner_by_inst[cnorm] = idx
+
+        # توزيع الموظفين حسب الترتيب:
+        # 1) المنصب المجبر أو الشاغر متاح للجميع حسب الترتيب.
+        # 2) منصب محتمل الشغور محمي لصاحبه ولا يُمس إلا إذا لُبّيت رغبة صاحبه (انتقل لمؤسسة أخرى).
+        final_granted_col: list[str] = []
+        moved_flags: list[bool] = []
+
+        for idx, row in df_emp.iterrows():
+            curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
+            curr_norm = norm_key(curr_inst)
+            post_t = row[col_post_type] if col_post_type else ""
+            wish_val = clean_str(row[col_wish_inst]) if col_wish_inst else ""
+            existing_granted = clean_str(row[col_granted_inst]) if col_granted_inst else ""
+
+            desired_targets: list[str] = []
+            for cand in [wish_val, existing_granted]:
+                cn = norm_key(cand)
+                if cn and cn != curr_norm and cn not in desired_targets:
+                    desired_targets.append(cn)
+
+            # إذا لم توجد رغبة صريحة، نبحث عن أول مؤسسة متاحة غير المؤسسة الحالية
+            candidate_targets = list(desired_targets)
+            for inorm in inst_order:
+                if inorm != curr_norm and inorm not in candidate_targets:
+                    candidate_targets.append(inorm)
+
+            selected_target_norm = None
+            for target_norm in candidate_targets:
+                if target_norm not in inst_pool:
+                    # إذا كانت المؤسسة مذكورة في الرغبة ولكن غير موجودة في جدول المؤسسات
+                    if target_norm in desired_targets:
+                        selected_target_norm = target_norm
+                        break
+                    continue
+
+                slot_info = inst_pool[target_norm]
+                # أولاً: المناصب المفتوحة (شاغر + مجبر)
+                if slot_info["open_slots"] > 0:
+                    slot_info["open_slots"] -= 1
+                    selected_target_norm = target_norm
+                    break
+
+                # ثانياً: مناصب تحررت فعلياً نتيجة انتقال موظف آخر
+                if slot_info["freed_out"] > 0:
+                    slot_info["freed_out"] -= 1
+                    selected_target_norm = target_norm
+                    break
+
+            if selected_target_norm:
+                dest_name = (
+                    inst_pool[selected_target_norm]["name"]
+                    if selected_target_norm in inst_pool
+                    else (wish_val or existing_granted or curr_inst)
+                )
+                final_granted_col.append(dest_name)
+                moved_flags.append(True)
+
+                # تحرير منصب الموظف المغادر ليصبح متاحاً للآخرين (حتى لو كان محتمل الشغور فقد لُبّيت رغبته)
+                if curr_norm in inst_pool:
+                    inst_pool[curr_norm]["freed_out"] += 1
+            else:
+                # عدم توفر مناصب أو بقاء المنصب محمياً: يثبت الموظف في منصبه الأصلي
+                final_granted_col.append(curr_inst)
+                moved_flags.append(False)
+
+        if col_granted_inst and len(final_granted_col) == len(df_emp):
+            df_emp[col_granted_inst] = final_granted_col
+
         updated[emp_key] = df_emp
 
-        info["curr_col"] = str(col_curr_inst)
-        info["granted_col"] = str(col_granted_inst)
-        info["total_col"] = str(col_total_score) if col_total_score else "غير محدد"
-        info["birth_col"] = str(col_birth) if col_birth else "غير محدد"
-
-        for seq_idx, (_, row) in enumerate(df_emp.iterrows()):
+        for seq_idx, ((_, row), has_moved) in enumerate(zip(df_emp.iterrows(), moved_flags)):
             emp_id = clean_str(row[col_num]) if col_num else ""
             full_name = " ".join(
                 p for p in [
@@ -417,20 +526,13 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
             if not curr_inst and not granted_inst and not full_name:
                 continue
 
-            if granted_inst:
-                info["filled_granted"] += 1
-
             curr_norm = norm_key(curr_inst)
             granted_norm = norm_key(granted_inst)
+            actually_moved = bool(has_moved and curr_norm and granted_norm and curr_norm != granted_norm)
 
-            has_moved = bool(curr_norm and granted_norm and curr_norm != granted_norm)
-
-            if has_moved:
-                info["moved"] += 1
+            if actually_moved:
                 outgoing_by_norm[curr_norm] = outgoing_by_norm.get(curr_norm, 0) + 1
                 incoming_by_norm[granted_norm] = incoming_by_norm.get(granted_norm, 0) + 1
-            elif curr_norm:
-                info["stable"] += 1
 
             comb_key = build_combined_sort_key(
                 row[col_total_score] if col_total_score else None,
@@ -438,7 +540,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
             )
 
             if curr_inst:
-                if has_moved:
+                if actually_moved:
                     status_curr = "مغادر / محوّل"
                     relation_info = f"الوجهة: {granted_inst}"
                 else:
@@ -462,7 +564,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                     "القرار": decision,
                 })
 
-            if has_moved and granted_inst:
+            if actually_moved and granted_inst:
                 reports_rows.append({
                     "المؤسسة": granted_inst,
                     "_inst_norm": granted_norm,
@@ -480,12 +582,13 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                     "القرار": decision,
                 })
 
+        # تحديث جدول المؤسسات بالموازاة مع التوزيع
         if inst_key is not None:
             df_inst = updated[inst_key].copy()
             col_inst_name = find_col(df_inst, ["المؤسسة", "المؤسسه"], 0)
             col_vacant = find_col(df_inst, ["شاغر"], 1)
-            col_reserved = find_col(df_inst, ["محجوز"], 2)
-            col_pot_vac = find_col(df_inst, ["محتمل الشغور"], 3)
+            col_reserved = find_col(df_inst, ["محجوز", "مجبر", "مجبور"], 2)
+            col_pot_vac = find_col(df_inst, ["محتمل الشغور", "محتمل"], 3)
             col_total = find_col(df_inst, ["المجموع"], 4)
             col_trans_to = find_col(df_inst, ["المناصب المحول إليها", "المحول إليها"], 5)
 
@@ -500,17 +603,20 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                         continue
 
                     i_norm = norm_key(inst_name)
-                    pot_vac_val = int(outgoing_by_norm.get(i_norm, 0))
-                    trans_to_val = int(incoming_by_norm.get(i_norm, 0))
+                    out_cnt = int(outgoing_by_norm.get(i_norm, 0))
+                    in_cnt = int(incoming_by_norm.get(i_norm, 0))
 
                     if col_pot_vac:
-                        df_inst.at[idx, col_pot_vac] = pot_vac_val
+                        current_pot = int(max(0.0, to_num(df_inst.at[idx, col_pot_vac])))
+                        df_inst.at[idx, col_pot_vac] = max(0, current_pot - out_cnt) if current_pot >= out_cnt else out_cnt
+
                     if col_trans_to:
-                        df_inst.at[idx, col_trans_to] = trans_to_val
+                        df_inst.at[idx, col_trans_to] = in_cnt
 
                     vac_val = to_num(df_inst.at[idx, col_vacant]) if col_vacant else 0.0
                     res_val = to_num(df_inst.at[idx, col_reserved]) if col_reserved else 0.0
-                    total_num = vac_val + res_val + pot_vac_val
+                    pot_after = to_num(df_inst.at[idx, col_pot_vac]) if col_pot_vac else 0.0
+                    total_num = vac_val + res_val + pot_after
 
                     if col_total:
                         df_inst.at[idx, col_total] = format_num(total_num)
@@ -533,7 +639,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
             kind="mergesort",
         ).reset_index(drop=True)
 
-    return updated, df_reports, info
+    return updated, df_reports
 
 
 uploaded_file = st.file_uploader(
@@ -553,19 +659,13 @@ if uploaded_file is not None:
             if norm_key(name) != "النتائج"
         }
         st.session_state.reports_df = pd.DataFrame()
-        st.session_state.run_info = {}
         st.session_state.loaded_file_id = file_id
 
     if st.button("تشغيل الحركة", type="primary"):
-        updated_sheets, df_rep, r_info = run_movement(st.session_state.sheets_data)
+        updated_sheets, df_rep = run_movement(st.session_state.sheets_data)
         st.session_state.sheets_data = updated_sheets
         st.session_state.reports_df = df_rep
-        st.session_state.run_info = r_info
-        st.success(
-            f"تم تشغيل الحركة والترتيب المدمج — المحوّلون: {r_info.get('moved', 0)} | المثبّتون: {r_info.get('stable', 0)} | "
-            f"المجموع: ({r_info.get('total_col')}) + تاريخ الميلاد: ({r_info.get('birth_col')}) | "
-            f"صفوف الممنوحة المملوءة: {r_info.get('filled_granted', 0)}"
-        )
+        st.success("تم تشغيل الحركة وتوزيع المناصب وتحديث جدول المؤسسات بنجاح.")
 
     sheet_names = list(st.session_state.sheets_data.keys())
     has_reports = not st.session_state.reports_df.empty
