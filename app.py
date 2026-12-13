@@ -224,24 +224,38 @@ with st.sidebar:
 render_styled_header()
 
 
+def is_empty_like(val) -> bool:
+    if val is None:
+        return True
+    try:
+        if pd.isna(val):
+            return True
+    except Exception:
+        pass
+    return str(val).strip().lower() in ("", "none", "nan", "nat", "<na>")
+
+
 def clean_str(val) -> str:
-    if val is None or pd.isna(val):
+    if is_empty_like(val):
         return ""
-    s = str(val).strip()
-    if s.lower() in ("none", "nan", "nat", "<na>"):
-        return ""
-    s = re.sub(r"\s+", " ", s)
-    return s
+    return re.sub(r"\s+", " ", str(val).strip())
 
 
 def sanitize_df_display(df: pd.DataFrame) -> pd.DataFrame:
-    """إزالة كلمة None وأي قيم فارغة شبيهة بـ NaN/NaT من جميع خلايا الجدول"""
-    cleaned = df.copy()
-    for col in cleaned.columns:
-        cleaned[col] = cleaned[col].apply(
-            lambda v: "" if (v is None or pd.isna(v) or str(v).strip().lower() in ("none", "nan", "nat", "<na>")) else v
-        )
-    return cleaned
+    """تنظيف الجدول من None والقيم الفارغة دون الإضرار بنوع البيانات"""
+    rows = []
+    for _, r in df.iterrows():
+        new_r = {}
+        for col in df.columns:
+            v = r[col]
+            if is_empty_like(v):
+                new_r[col] = ""
+            else:
+                new_r[col] = v
+        rows.append(new_r)
+    if not rows:
+        return pd.DataFrame(columns=df.columns)
+    return pd.DataFrame(rows, columns=df.columns).astype(object)
 
 
 def norm_key(val: str) -> str:
@@ -264,8 +278,7 @@ def core_inst_tokens(val: str) -> set[str]:
         " ",
         s,
     )
-    tokens = {t for t in re.findall(r"[a-z0-9\u0621-\u064a]+", s) if len(t) >= 2}
-    return tokens
+    return {t for t in re.findall(r"[a-z0-9\u0621-\u064a]+", s) if len(t) >= 2}
 
 
 def find_col(
@@ -324,11 +337,9 @@ def find_choice_cols(
 
 
 def to_num(val) -> float:
-    if val is None or pd.isna(val):
+    if is_empty_like(val):
         return 0.0
     s = str(val).strip().replace(",", ".")
-    if s.lower() in ("none", "nan", "nat", "<na>", ""):
-        return 0.0
     s = re.sub(r"[^\d.\-]", "", s)
     num = pd.to_numeric(s, errors="coerce")
     return 0.0 if pd.isna(num) else float(num)
@@ -472,7 +483,7 @@ def try_assign_slot(
 
 
 def detect_inst_sheet_key(updated: dict, emp_key: str | None) -> str | None:
-    """تحديد ورقة المؤسسات بدقة دون خطأ"""
+    """تحديد ورقة المؤسسات بدقة"""
     for k in updated:
         if k == emp_key:
             continue
@@ -523,7 +534,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
     }
 
     if emp_key is not None:
-        df_emp = filter_non_empty_employees(updated[emp_key])
+        df_emp = filter_non_empty_employees(updated[emp_key]).astype(object)
 
         col_num = find_col(df_emp, ["الرقم", "رقم"], 0)
         col_fname = find_col(df_emp, ["اللقب"], 1)
@@ -563,7 +574,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
         if col_granted_inst is None:
             col_granted_inst = "المؤسسة الممنوحة"
             if col_granted_inst not in df_emp.columns:
-                df_emp[col_granted_inst] = ""
+                df_emp[col_granted_inst] = pd.Series([""] * len(df_emp), dtype=object)
 
         choice_cols = find_choice_cols(
             df_emp,
@@ -573,14 +584,14 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
         col_decision = find_col(df_emp, ["القرار", "الملاحظة"], None)
 
         summary["total_emp"] = len(df_emp)
-        df_emp = sort_by_criterion_only(df_emp, col_criterion)
+        df_emp = sort_by_criterion_only(df_emp, col_criterion).astype(object)
 
         inst_pool: dict[str, dict] = {}
         inst_order: list[str] = []
         has_inst_map = False
 
         if inst_key is not None:
-            df_inst_init = updated[inst_key].copy()
+            df_inst_init = updated[inst_key].copy().astype(object)
             col_inst_name_i = find_col(df_inst_init, ["المؤسسة", "المؤسسه"], 0)
             col_vac_i = find_col(df_inst_init, ["شاغر"], 1)
             col_forced_i = find_col(df_inst_init, ["مجبر", "مجبور", "محجوز"], 2)
@@ -728,7 +739,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                 moved_flags[idx] = False
 
         if col_granted_inst and len(final_granted_col) == len(df_emp):
-            df_emp[col_granted_inst] = final_granted_col
+            df_emp[col_granted_inst] = pd.Series(final_granted_col, index=df_emp.index, dtype=object)
 
         updated[emp_key] = sanitize_df_display(df_emp)
 
@@ -820,7 +831,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                 })
 
         if inst_key is not None:
-            df_inst = updated[inst_key].copy()
+            df_inst = updated[inst_key].copy().astype(object)
             col_inst_name = find_col(df_inst, ["المؤسسة", "المؤسسه"], 0)
             col_vacant = find_col(df_inst, ["شاغر"], 1)
             col_forced_or_res = find_col(df_inst, ["مجبر", "مجبور", "محجوز"], 2)
@@ -830,7 +841,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
 
             combined_col_name = "مجموع العمودين الأخيرين"
             if combined_col_name not in df_inst.columns:
-                df_inst[combined_col_name] = 0
+                df_inst[combined_col_name] = pd.Series([0] * len(df_inst), index=df_inst.index, dtype=object)
 
             if col_inst_name:
                 for idx, i_row in df_inst.iterrows():
@@ -845,13 +856,13 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                     used_freed = int(used_freed_by_norm.get(i_norm, 0))
                     used_forced = int(used_forced_by_norm.get(i_norm, 0))
 
-                    vac_init = int(max(0.0, to_num(df_inst.at[idx, col_vacant]) if col_vacant else 0.0))
-                    forced_init = int(max(0.0, to_num(df_inst.at[idx, col_forced_or_res]) if col_forced_or_res else 0.0))
-                    pot_init = int(max(0.0, to_num(df_inst.at[idx, col_pot_vac]) if col_pot_vac else 0.0))
+                    vac_init = int(max(0.0, to_num(i_row[col_vacant]) if col_vacant else 0.0))
+                    forced_init = int(max(0.0, to_num(i_row[col_forced_or_res]) if col_forced_or_res else 0.0))
+                    pot_init = int(max(0.0, to_num(i_row[col_pot_vac]) if col_pot_vac else 0.0))
 
-                    vac_updated = max(0, vac_init - used_vac + out_cnt - used_freed)
-                    forced_updated = max(0, forced_init - used_forced)
-                    pot_updated = max(0, pot_init - out_cnt)
+                    vac_updated = int(max(0, vac_init - used_vac + out_cnt - used_freed))
+                    forced_updated = int(max(0, forced_init - used_forced))
+                    pot_updated = int(max(0, pot_init - out_cnt))
 
                     if col_vacant:
                         df_inst.at[idx, col_vacant] = vac_updated
@@ -860,11 +871,11 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                     if col_pot_vac:
                         df_inst.at[idx, col_pot_vac] = pot_updated
                     if col_trans_to:
-                        df_inst.at[idx, col_trans_to] = in_cnt
+                        df_inst.at[idx, col_trans_to] = int(in_cnt)
 
-                    total_num = vac_updated + forced_updated + pot_updated
+                    total_num = format_num(vac_updated + forced_updated + pot_updated)
                     if col_total:
-                        df_inst.at[idx, col_total] = format_num(total_num)
+                        df_inst.at[idx, col_total] = total_num
 
                     candidate_cols = [c for c in df_inst.columns if c != combined_col_name]
                     if len(candidate_cols) >= 2:
@@ -906,7 +917,7 @@ if uploaded_file is not None:
             df_s = sanitize_df_display(pd.read_excel(excel_file, sheet_name=name))
             if any(w in norm_key(name) for w in ["موظف", "موظفون", "العاملون", "الاساتذه", "الأساتذة"]):
                 df_s = filter_non_empty_employees(df_s)
-            loaded_sheets[name] = df_s
+            loaded_sheets[name] = sanitize_df_display(df_s)
 
         st.session_state.sheets_data = loaded_sheets
         st.session_state.reports_df = pd.DataFrame()
