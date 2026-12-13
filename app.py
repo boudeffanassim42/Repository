@@ -260,6 +260,39 @@ def find_col(
     return None
 
 
+def find_choice_cols(
+    df: pd.DataFrame,
+    exclude_cols: set[str] | None = None,
+    max_choices: int = 5,
+) -> list[str]:
+    """اكتشاف أعمدة الخيارات حتى 5 خيارات بالترتيب (الخيار 1 .. الخيار 5)"""
+    excluded = exclude_cols or set()
+    numbered: dict[int, str] = {}
+    unnumbered: list[str] = []
+
+    for col in df.columns:
+        if col in excluded:
+            continue
+        cn = norm_key(col)
+        if any(k in cn for k in ["خيار", "اختيار", "رغبه", "رغبة", "مطلوبه", "مطلوبة"]):
+            num_match = re.search(r"\b([1-5])\b", cn) or re.search(r"([1-5])", cn)
+            if num_match:
+                idx_num = int(num_match.group(1))
+                if idx_num not in numbered:
+                    numbered[idx_num] = col
+            else:
+                unnumbered.append(col)
+
+    ordered: list[str] = [numbered[i] for i in sorted(numbered.keys()) if 1 <= i <= max_choices]
+    for col in unnumbered:
+        if len(ordered) >= max_choices:
+            break
+        if col not in ordered:
+            ordered.append(col)
+
+    return ordered[:max_choices]
+
+
 def to_num(val) -> float:
     if pd.isna(val):
         return 0.0
@@ -336,11 +369,6 @@ def sort_by_combined_criterion(
     return sorted_df
 
 
-def is_forced_post(val) -> bool:
-    n = norm_key(val)
-    return "مجبر" in n or "مجبور" in n
-
-
 def is_potential_vacancy_post(val) -> bool:
     n = norm_key(val)
     return "محتمل" in n or "شغور" in n
@@ -378,23 +406,24 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             ["المجموع", "مجموع", "النقاط", "نقطة"],
             None,
         )
-        col_wish_inst = find_col(
-            df_emp,
-            ["الرغبة", "الرغبه", "المؤسسة المطلوبة", "المطلوبة", "الوجهة"],
-            None,
-            exclude_cols={col_curr_inst} if col_curr_inst else set(),
-        )
         col_granted_inst = find_col(
             df_emp,
             ["المؤسسة الممنوحة", "المؤسسه الممنوحه", "الممنوحة"],
             None,
             exclude_cols={col_curr_inst} if col_curr_inst else set(),
         )
+        choice_cols = find_choice_cols(
+            df_emp,
+            exclude_cols={c for c in [col_curr_inst, col_granted_inst] if c},
+            max_choices=5,
+        )
         col_decision = find_col(df_emp, ["القرار", "الملاحظة"], None)
 
         df_emp = sort_by_combined_criterion(df_emp, col_total_score, col_birth)
 
-        # تجهيز مناصب المؤسسات: الشاغر + المجبر متاحان، ومحتمل الشغور محمي لصاحبه إلا إذا لُبّيت رغبته
+        # تجهيز مناصب المؤسسات:
+        # - الشاغر + المجبر متاحان لكل المشتركين حسب الترتيب.
+        # - منصب محتمل الشغور محمي لصاحبه ولا يُمس إلا إذا لُبّيت رغبة صاحبه وانتقل.
         inst_pool: dict[str, dict] = {}
         inst_order: list[str] = []
 
@@ -415,19 +444,15 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                     forced_n = int(max(0.0, to_num(i_row[col_forced_i]) if col_forced_i else 0.0))
                     pot_n = int(max(0.0, to_num(i_row[col_pot_vac_i]) if col_pot_vac_i else 0.0))
 
-                    # الشاغر والمجبر متاحان مباشرة لكل المشتركين
-                    open_slots = vac_n + forced_n
                     inst_pool[inorm] = {
                         "name": iname,
                         "norm": inorm,
-                        "open_slots": open_slots,
+                        "open_slots": vac_n + forced_n,
                         "protected_slots": pot_n,
-                        "assigned_in": 0,
                         "freed_out": 0,
                     }
                     inst_order.append(inorm)
 
-        # تحديد الموظفين أصحاب المناصب المحمية (محتمل الشغور) في مؤسساتهم الحالية
         protected_owner_by_inst: dict[str, int] = {}
         for idx, row in df_emp.iterrows():
             curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
@@ -437,9 +462,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                 if cnorm not in protected_owner_by_inst:
                     protected_owner_by_inst[cnorm] = idx
 
-        # توزيع الموظفين حسب الترتيب:
-        # 1) المنصب المجبر أو الشاغر متاح للجميع حسب الترتيب.
-        # 2) منصب محتمل الشغور محمي لصاحبه ولا يُمس إلا إذا لُبّيت رغبة صاحبه (انتقل لمؤسسة أخرى).
+        # توزيع الموظفين بالترتيب حسب خياراتهم الخمسة (1 .. 5)
         final_granted_col: list[str] = []
         moved_flags: list[bool] = []
 
@@ -447,57 +470,51 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
             curr_norm = norm_key(curr_inst)
             post_t = row[col_post_type] if col_post_type else ""
-            wish_val = clean_str(row[col_wish_inst]) if col_wish_inst else ""
-            existing_granted = clean_str(row[col_granted_inst]) if col_granted_inst else ""
+            is_curr_protected_owner = (
+                curr_norm in protected_owner_by_inst and protected_owner_by_inst[curr_norm] == idx
+            )
 
-            desired_targets: list[str] = []
-            for cand in [wish_val, existing_granted]:
-                cn = norm_key(cand)
-                if cn and cn != curr_norm and cn not in desired_targets:
-                    desired_targets.append(cn)
-
-            # إذا لم توجد رغبة صريحة، نبحث عن أول مؤسسة متاحة غير المؤسسة الحالية
-            candidate_targets = list(desired_targets)
-            for inorm in inst_order:
-                if inorm != curr_norm and inorm not in candidate_targets:
-                    candidate_targets.append(inorm)
+            wishes: list[tuple[str, str]] = []
+            for c_col in choice_cols[:5]:
+                w_raw = clean_str(row[c_col])
+                w_norm = norm_key(w_raw)
+                if w_norm and w_norm != curr_norm and all(w_norm != x[0] for x in wishes):
+                    wishes.append((w_norm, w_raw))
 
             selected_target_norm = None
-            for target_norm in candidate_targets:
-                if target_norm not in inst_pool:
-                    # إذا كانت المؤسسة مذكورة في الرغبة ولكن غير موجودة في جدول المؤسسات
-                    if target_norm in desired_targets:
-                        selected_target_norm = target_norm
+            selected_target_raw = ""
+
+            for w_norm, w_raw in wishes:
+                if w_norm in inst_pool:
+                    slot_info = inst_pool[w_norm]
+                    if slot_info["open_slots"] > 0:
+                        slot_info["open_slots"] -= 1
+                        selected_target_norm = w_norm
+                        selected_target_raw = slot_info["name"]
                         break
-                    continue
-
-                slot_info = inst_pool[target_norm]
-                # أولاً: المناصب المفتوحة (شاغر + مجبر)
-                if slot_info["open_slots"] > 0:
-                    slot_info["open_slots"] -= 1
-                    selected_target_norm = target_norm
-                    break
-
-                # ثانياً: مناصب تحررت فعلياً نتيجة انتقال موظف آخر
-                if slot_info["freed_out"] > 0:
-                    slot_info["freed_out"] -= 1
-                    selected_target_norm = target_norm
+                    if slot_info["freed_out"] > 0:
+                        slot_info["freed_out"] -= 1
+                        selected_target_norm = w_norm
+                        selected_target_raw = slot_info["name"]
+                        break
+                else:
+                    selected_target_norm = w_norm
+                    selected_target_raw = w_raw
                     break
 
             if selected_target_norm:
-                dest_name = (
-                    inst_pool[selected_target_norm]["name"]
-                    if selected_target_norm in inst_pool
-                    else (wish_val or existing_granted or curr_inst)
-                )
-                final_granted_col.append(dest_name)
+                final_granted_col.append(selected_target_raw)
                 moved_flags.append(True)
 
-                # تحرير منصب الموظف المغادر ليصبح متاحاً للآخرين (حتى لو كان محتمل الشغور فقد لُبّيت رغبته)
                 if curr_norm in inst_pool:
-                    inst_pool[curr_norm]["freed_out"] += 1
+                    if is_curr_protected_owner:
+                        inst_pool[curr_norm]["protected_slots"] = max(
+                            0, inst_pool[curr_norm]["protected_slots"] - 1
+                        )
+                        inst_pool[curr_norm]["freed_out"] += 1
+                    elif not is_potential_vacancy_post(post_t):
+                        inst_pool[curr_norm]["freed_out"] += 1
             else:
-                # عدم توفر مناصب أو بقاء المنصب محمياً: يثبت الموظف في منصبه الأصلي
                 final_granted_col.append(curr_inst)
                 moved_flags.append(False)
 
