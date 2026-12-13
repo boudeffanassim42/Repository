@@ -1,4 +1,3 @@
-import base64
 import io
 import os
 import re
@@ -55,6 +54,8 @@ def find_header_image() -> tuple[str, str, str] | None:
 
     if not found_path:
         return None
+
+    import base64
 
     with open(found_path, "rb") as img_file:
         encoded_img = base64.b64encode(img_file.read()).decode("utf-8")
@@ -228,6 +229,7 @@ def clean_str(val) -> str:
 def norm_key(val: str) -> str:
     """تطبيع النص للمطابقة الذكية دون تغيير النص الأصلي المعروض"""
     s = clean_str(val).lower()
+    s = re.sub(r"[\u064b-\u065f\u0670]", "", s)
     s = re.sub(r"[إأآا]", "ا", s)
     s = re.sub(r"ى", "ي", s)
     s = re.sub(r"ة", "ه", s)
@@ -263,8 +265,40 @@ def to_num(val) -> float:
     return 0.0 if pd.isna(num) else float(num)
 
 
+def parse_rank_value(val) -> tuple[int, float, str]:
+    """تحويل قيمة معيار الترتيب إلى مفتاح فرز منظم (رقم صحيح، رقم عشري، أو نص)"""
+    s = clean_str(val)
+    if not s:
+        return (2, float("inf"), "")
+    num = pd.to_numeric(s, errors="coerce")
+    if not pd.isna(num):
+        return (0, float(num), s)
+    match = re.search(r"-?\d+(?:\.\d+)?", s)
+    if match:
+        return (0, float(match.group(0)), s)
+    return (1, float("inf"), norm_key(s))
+
+
 def format_num(val: float) -> int | float:
     return int(val) if float(val).is_integer() else round(float(val), 2)
+
+
+def sort_employees_by_rank(df_emp: pd.DataFrame, rank_col: str | None) -> pd.DataFrame:
+    if df_emp.empty or not rank_col or rank_col not in df_emp.columns:
+        return df_emp.copy()
+
+    work = df_emp.copy()
+    parsed = work[rank_col].apply(parse_rank_value)
+    work["_r_grp"] = parsed.apply(lambda x: x[0])
+    work["_r_num"] = parsed.apply(lambda x: x[1])
+    work["_r_txt"] = parsed.apply(lambda x: x[2])
+
+    work = work.sort_values(
+        by=["_r_grp", "_r_num", "_r_txt"],
+        ascending=[True, True, True],
+        kind="mergesort",
+    ).drop(columns=["_r_grp", "_r_num", "_r_txt"]).reset_index(drop=True)
+    return work
 
 
 def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
@@ -280,6 +314,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
     summary = {
         "curr_col": None,
         "granted_col": None,
+        "rank_col": None,
         "moved": 0,
         "stable": 0,
     }
@@ -290,6 +325,11 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
         col_num = find_col(df_emp, ["رقم"], 0)
         col_fname = find_col(df_emp, ["اللقب"], 1)
         col_lname = find_col(df_emp, ["الاسم"], 2)
+        col_rank = find_col(
+            df_emp,
+            ["الترتيب", "ترتيب", "رتبة الترتيب", "مرتبة"],
+            fallback_idx=None,
+        )
         col_curr_inst = find_col(
             df_emp,
             ["المؤسسة الحالية", "المؤسسه الحاليه", "الحالية"],
@@ -303,11 +343,16 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
         )
         col_decision = find_col(df_emp, ["القرار", "الملاحظة"], 15)
 
+        df_emp = sort_employees_by_rank(df_emp, col_rank)
+        updated[emp_key] = df_emp
+
         summary["curr_col"] = str(col_curr_inst)
         summary["granted_col"] = str(col_granted_inst)
+        summary["rank_col"] = str(col_rank) if col_rank else "غير موجود (بقي الترتيب الأصلي)"
 
-        for _, row in df_emp.iterrows():
+        for order_idx, (_, row) in enumerate(df_emp.iterrows()):
             emp_id = clean_str(row[col_num]) if col_num else ""
+            rank_val = clean_str(row[col_rank]) if col_rank else ""
             full_name = " ".join(
                 p for p in [
                     clean_str(row[col_fname]) if col_fname else "",
@@ -336,6 +381,8 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
             elif curr_norm:
                 summary["stable"] += 1
 
+            rank_sort_key = parse_rank_value(rank_val) if col_rank else (1, float(order_idx), "")
+
             if curr_inst:
                 if has_moved:
                     status_curr = "مغادر / محوّل"
@@ -347,6 +394,11 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                 reports_rows.append({
                     "المؤسسة": curr_inst,
                     "_inst_norm": curr_norm,
+                    "_rank_grp": rank_sort_key[0],
+                    "_rank_num": rank_sort_key[1],
+                    "_rank_txt": rank_sort_key[2],
+                    "_seq": order_idx,
+                    "الترتيب": rank_val if col_rank else (order_idx + 1),
                     "رقم": emp_id,
                     "الموظف": full_name,
                     "الصفة في المؤسسة": status_curr,
@@ -355,12 +407,18 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                 })
 
             if has_moved and granted_inst:
+                status_arr = "محوّل إليها حديثاً"
                 reports_rows.append({
                     "المؤسسة": granted_inst,
                     "_inst_norm": granted_norm,
+                    "_rank_grp": rank_sort_key[0],
+                    "_rank_num": rank_sort_key[1],
+                    "_rank_txt": rank_sort_key[2],
+                    "_seq": order_idx,
+                    "الترتيب": rank_val if col_rank else (order_idx + 1),
                     "رقم": emp_id,
                     "الموظف": full_name,
-                    "الصفة في المؤسسة": "محوّل إليها حديثاً",
+                    "الصفة في المؤسسة": status_arr,
                     "الوجهة / المصدر": f"قادم من: {curr_inst}",
                     "القرار": decision,
                 })
@@ -411,6 +469,13 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
             updated[inst_key] = df_inst
 
     df_reports = pd.DataFrame(reports_rows)
+    if not df_reports.empty:
+        df_reports = df_reports.sort_values(
+            by=["_rank_grp", "_rank_num", "_rank_txt", "_seq"],
+            ascending=[True, True, True, True],
+            kind="mergesort",
+        ).reset_index(drop=True)
+
     return updated, df_reports, summary
 
 
@@ -440,7 +505,8 @@ if uploaded_file is not None:
         st.session_state.reports_df = df_rep
         st.session_state.run_summary = summ
         st.success(
-            f"تم تشغيل الحركة — المحوّلون: {summ.get('moved', 0)} | المثبّتون: {summ.get('stable', 0)} | "
+            f"تم تشغيل الحركة والترتيب — معيار الترتيب: ({summ.get('rank_col')}) | "
+            f"المحوّلون: {summ.get('moved', 0)} | المثبّتون: {summ.get('stable', 0)} | "
             f"عمود الحالية: ({summ.get('curr_col')}) | عمود الممنوحة: ({summ.get('granted_col')})"
         )
 
@@ -465,14 +531,26 @@ if uploaded_file is not None:
             st.subheader("تقارير المؤسسات الشاملة")
             df_rep = st.session_state.reports_df.copy()
 
-            inst_options = ["الكل"] + sorted(df_rep["المؤسسة"].dropna().unique().tolist())
-            selected_inst = st.selectbox("اختر مؤسسة لعرض تقريرها الكامل", inst_options)
+            c_filter, c_order = st.columns([3, 1])
+            with c_filter:
+                inst_options = ["الكل"] + sorted(df_rep["المؤسسة"].dropna().unique().tolist())
+                selected_inst = st.selectbox("اختر مؤسسة لعرض تقريرها الكامل", inst_options)
+            with c_order:
+                sort_dir = st.selectbox("اتجاه معيار الترتيب", ["تصاعدي (1 ← ...)", "تنازلي"])
 
             if selected_inst == "الكل":
-                scoped_df = df_rep
+                scoped_df = df_rep.copy()
             else:
                 sel_norm = norm_key(selected_inst)
-                scoped_df = df_rep[df_rep["_inst_norm"] == sel_norm]
+                scoped_df = df_rep[df_rep["_inst_norm"] == sel_norm].copy()
+
+            is_asc = sort_dir.startswith("تصاعدي")
+            if "_rank_grp" in scoped_df.columns:
+                scoped_df = scoped_df.sort_values(
+                    by=["_rank_grp", "_rank_num", "_rank_txt", "_seq"],
+                    ascending=[is_asc, is_asc, is_asc, is_asc],
+                    kind="mergesort",
+                ).reset_index(drop=True)
 
             stable_count = int((scoped_df["الصفة في المؤسسة"] == "مثبّت / مستقر").sum())
             outgoing_count = int((scoped_df["الصفة في المؤسسة"] == "مغادر / محوّل").sum())
@@ -484,7 +562,10 @@ if uploaded_file is not None:
             m3.metric("المغادرون / المحوّلون", outgoing_count)
             m4.metric("المحوّلون إليها حديثاً", incoming_count)
 
-            view_df = scoped_df.drop(columns=["_inst_norm"], errors="ignore")
+            view_df = scoped_df.drop(
+                columns=["_inst_norm", "_rank_grp", "_rank_num", "_rank_txt", "_seq"],
+                errors="ignore",
+            )
             st.dataframe(view_df, use_container_width=True)
 
     output = io.BytesIO()
@@ -492,7 +573,10 @@ if uploaded_file is not None:
         for name, df_item in st.session_state.sheets_data.items():
             df_item.to_excel(writer, sheet_name=name[:31], index=False)
         if has_reports:
-            export_rep = st.session_state.reports_df.drop(columns=["_inst_norm"], errors="ignore")
+            export_rep = st.session_state.reports_df.drop(
+                columns=["_inst_norm", "_rank_grp", "_rank_num", "_rank_txt", "_seq"],
+                errors="ignore",
+            )
             export_rep.to_excel(writer, sheet_name="تقارير_المؤسسات", index=False)
     output.seek(0)
 
