@@ -379,7 +379,7 @@ def is_potential_vacancy_post(val) -> bool:
 
 
 def match_existing_institution(raw_name: str, inst_pool: dict[str, dict]) -> str | None:
-    """مطابقة مباشرة مع أسماء المؤسسات الموجودة فعلياً في صفحة المؤسسات"""
+    """مطابقة دقيقة مع أسماء المؤسسات الموجودة في صفحة المؤسسات"""
     wn = norm_key(raw_name)
     if not wn or not inst_pool:
         return None
@@ -467,15 +467,6 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                     }
                 has_inst_map = len(inst_pool) > 0
 
-        protected_owner_by_inst: dict[str, int] = {}
-        for idx, row in df_emp.iterrows():
-            curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
-            post_t = row[col_post_type] if col_post_type else ""
-            if curr_inst and is_potential_vacancy_post(post_t):
-                cnorm = match_existing_institution(curr_inst, inst_pool) or norm_key(curr_inst)
-                if cnorm not in protected_owner_by_inst:
-                    protected_owner_by_inst[cnorm] = idx
-
         final_granted_col: list[str] = []
         moved_flags: list[bool] = []
 
@@ -485,9 +476,6 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                 match_existing_institution(curr_inst, inst_pool) if has_inst_map else norm_key(curr_inst)
             ) or norm_key(curr_inst)
             post_t = row[col_post_type] if col_post_type else ""
-            is_curr_protected_owner = (
-                curr_norm in protected_owner_by_inst and protected_owner_by_inst[curr_norm] == idx
-            )
 
             valid_wishes: list[str] = []
             for c_col in choice_cols[:5]:
@@ -512,6 +500,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
 
                 if has_inst_map:
                     slot_info = inst_pool[w_norm]
+                    # الأولوية للمناصب الشاغرة الأصلية أو التي تحررت بانتقال موظف آخر ثم المجبر
                     if slot_info["vac_left"] > 0:
                         slot_info["vac_left"] -= 1
                         used_vacant_by_norm[w_norm] = used_vacant_by_norm.get(w_norm, 0) + 1
@@ -532,9 +521,10 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                 final_granted_col.append(dest_name)
                 moved_flags.append(True)
 
+                # عند انتقال الموظف فعلياً من مؤسسته الأصلية يصبح منصبه شاغراً قابلاً للمنافسة
                 if curr_norm in inst_pool:
                     inst_pool[curr_norm]["freed_vac"] += 1
-                    if is_curr_protected_owner or is_potential_vacancy_post(post_t):
+                    if is_potential_vacancy_post(post_t):
                         inst_pool[curr_norm]["pot_left"] = max(
                             0, inst_pool[curr_norm]["pot_left"] - 1
                         )
@@ -542,7 +532,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                 stay_name = inst_pool[curr_norm]["name"] if curr_norm in inst_pool else curr_inst
                 final_granted_col.append(stay_name if stay_name else curr_inst)
                 moved_flags.append(False)
-                if explicit_stay_wish and curr_norm in inst_pool and is_curr_protected_owner:
+                if explicit_stay_wish and curr_norm in inst_pool and is_potential_vacancy_post(post_t):
                     inst_pool[curr_norm]["pot_left"] = max(
                         0, inst_pool[curr_norm]["pot_left"] - 1
                     )
