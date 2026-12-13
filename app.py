@@ -235,7 +235,7 @@ def clean_str(val) -> str:
 
 
 def norm_key(val: str) -> str:
-    """تطبيع النص للمطابقة الدقيقة دون تغيير النص الأصلي المعروض"""
+    """تطبيع النص للمطابقة دون تغيير النص الأصلي المعروض"""
     s = clean_str(val).lower()
     s = re.sub(r"[\u064b-\u065f\u0670]", "", s)
     s = re.sub(r"[إأآا]", "ا", s)
@@ -244,6 +244,18 @@ def norm_key(val: str) -> str:
     s = re.sub(r"ؤ", "و", s)
     s = re.sub(r"ئ", "ي", s)
     return s
+
+
+def core_inst_tokens(val: str) -> set[str]:
+    """استخراج الكلمات الجوهرية لاسم المؤسسة بعد إزالة الكلمات التمهيدية العامة"""
+    s = norm_key(val)
+    s = re.sub(
+        r"\b(مؤسسه|موسسه|ثانويه|متوسطه|ابتدائيه|مدرسه|مجمع|اكماليه|ثانوي|متوسط|ابتدائي|ال)\b",
+        " ",
+        s,
+    )
+    tokens = {t for t in re.findall(r"[a-z0-9\u0621-\u064a]+", s) if len(t) >= 2}
+    return tokens
 
 
 def find_col(
@@ -305,6 +317,8 @@ def to_num(val) -> float:
     if pd.isna(val):
         return 0.0
     s = str(val).strip().replace(",", ".")
+    if s.lower() in ("none", "nan", "nat", ""):
+        return 0.0
     s = re.sub(r"[^\d.\-]", "", s)
     num = pd.to_numeric(s, errors="coerce")
     return 0.0 if pd.isna(num) else float(num)
@@ -314,8 +328,8 @@ def format_num(val: float) -> int | float:
     return int(val) if float(val).is_integer() else round(float(val), 2)
 
 
-def parse_total_score(val) -> tuple[int, float]:
-    """استخراج المجموع للفرز من الأعلى إلى الأدنى"""
+def parse_criterion_key(val) -> tuple[int, float]:
+    """الفرز حسب قيمة معيار الترتيب فقط (من الأعلى إلى الأدنى)"""
     s = clean_str(val)
     if not s:
         return (1, 0.0)
@@ -329,61 +343,23 @@ def parse_total_score(val) -> tuple[int, float]:
     return (0, -float(num))
 
 
-def parse_age_key(age_val, birth_val) -> tuple[int, float]:
-    """استخراج السن للفرز تنازلياً (الأكبر سناً أولاً)، ثم تاريخ الميلاد كاحتياط"""
-    s_age = clean_str(age_val)
-    if s_age:
-        s_clean = s_age.replace(",", ".")
-        match = re.search(r"-?\d+(?:\.\d+)?", s_clean)
-        if match:
-            num = pd.to_numeric(match.group(0), errors="coerce")
-            if not pd.isna(num):
-                return (0, -float(num))
-
-    if birth_val is not None and not pd.isna(birth_val) and clean_str(birth_val):
-        dt = pd.to_datetime(birth_val, errors="coerce", dayfirst=True)
-        if pd.isna(dt):
-            dt = pd.to_datetime(clean_str(birth_val), errors="coerce", dayfirst=True)
-        if not pd.isna(dt):
-            return (0, float(dt.timestamp()))
-
-    return (1, float("inf"))
-
-
-def build_combined_sort_key(total_val, age_val, birth_val) -> tuple[int, float, int, float]:
-    t_grp, t_score = parse_total_score(total_val)
-    a_grp, a_val = parse_age_key(age_val, birth_val)
-    return (t_grp, t_score, a_grp, a_val)
-
-
-def sort_by_combined_criterion(
+def sort_by_criterion_only(
     df: pd.DataFrame,
-    total_col: str | None,
-    age_col: str | None,
-    birth_col: str | None,
+    criterion_col: str | None,
 ) -> pd.DataFrame:
-    if df.empty or (not total_col and not age_col and not birth_col):
+    if df.empty or not criterion_col or criterion_col not in df.columns:
         return df.copy()
 
     work = df.copy()
-    keys = work.apply(
-        lambda r: build_combined_sort_key(
-            r[total_col] if total_col and total_col in work.columns else None,
-            r[age_col] if age_col and age_col in work.columns else None,
-            r[birth_col] if birth_col and birth_col in work.columns else None,
-        ),
-        axis=1,
-    )
-    work["_c_t_grp"] = keys.apply(lambda x: x[0])
-    work["_c_t_val"] = keys.apply(lambda x: x[1])
-    work["_c_a_grp"] = keys.apply(lambda x: x[2])
-    work["_c_a_val"] = keys.apply(lambda x: x[3])
+    keys = work[criterion_col].apply(parse_criterion_key)
+    work["_c_grp"] = keys.apply(lambda x: x[0])
+    work["_c_val"] = keys.apply(lambda x: x[1])
 
     sorted_df = work.sort_values(
-        by=["_c_t_grp", "_c_t_val", "_c_a_grp", "_c_a_val"],
-        ascending=[True, True, True, True],
+        by=["_c_grp", "_c_val"],
+        ascending=[True, True],
         kind="mergesort",
-    ).drop(columns=["_c_t_grp", "_c_t_val", "_c_a_grp", "_c_a_val"]).reset_index(drop=True)
+    ).drop(columns=["_c_grp", "_c_val"]).reset_index(drop=True)
     return sorted_df
 
 
@@ -398,12 +374,33 @@ def is_forced_post(val) -> bool:
 
 
 def match_existing_institution(raw_name: str, inst_pool: dict[str, dict]) -> str | None:
-    """مطابقة دقيقة مع أسماء المؤسسات الموجودة في صفحة المؤسسات"""
+    """مطابقة اسم المؤسسة مع قائمة المؤسسات الموجودة في صفحة المؤسسات"""
     wn = norm_key(raw_name)
     if not wn or not inst_pool:
         return None
     if wn in inst_pool:
         return wn
+
+    w_tokens = core_inst_tokens(raw_name)
+    if w_tokens:
+        best_key = None
+        best_score = 0
+        ambiguous = False
+        for k in inst_pool.keys():
+            k_tokens = core_inst_tokens(k)
+            if not k_tokens:
+                continue
+            if w_tokens.issubset(k_tokens) or k_tokens.issubset(w_tokens):
+                overlap = len(w_tokens.intersection(k_tokens))
+                if overlap > best_score:
+                    best_score = overlap
+                    best_key = k
+                    ambiguous = False
+                elif overlap == best_score and k != best_key:
+                    ambiguous = True
+        if best_key and not ambiguous:
+            return best_key
+
     return None
 
 
@@ -416,7 +413,7 @@ def try_assign_slot(
     used_freed_by_norm: dict[str, int],
     used_forced_by_norm: dict[str, int],
 ) -> bool:
-    """محاولة إسناد منصب متاح في مؤسسة موجودة بالخريطة وتحرير منصب المغادر كشاغر"""
+    """إسناد منصب متاح في مؤسسة موجودة بالخريطة وتحرير منصب المغادر كشاغر"""
     if not target_norm or target_norm not in inst_pool:
         return False
     if curr_norm and target_norm == curr_norm:
@@ -465,57 +462,71 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
         "total_emp": 0,
         "moved_emp": 0,
         "deferred_forced": 0,
-        "granted_col_created": False,
     }
 
     if emp_key is not None:
-        df_emp = updated[emp_key].copy()
-        summary["total_emp"] = len(df_emp)
+        raw_emp = updated[emp_key].copy()
 
-        col_num = find_col(df_emp, ["الرقم", "رقم"], 0)
-        col_fname = find_col(df_emp, ["اللقب"], 1)
-        col_lname = find_col(df_emp, ["الاسم"], 2)
-        col_post_type = find_col(df_emp, ["نوع المنصب", "المنصب", "الصفة"], 3)
+        col_num = find_col(raw_emp, ["الرقم", "رقم"], 0)
+        col_fname = find_col(raw_emp, ["اللقب"], 1)
+        col_lname = find_col(raw_emp, ["الاسم"], 2)
+        col_post_type = find_col(raw_emp, ["نوع المنصب", "المنصب", "الصفة"], 3)
         col_curr_inst = find_col(
-            df_emp,
+            raw_emp,
             ["المؤسسة الحالية", "المؤسسه الحاليه", "الحالية"],
             4,
         )
         col_birth = find_col(
-            df_emp,
+            raw_emp,
             ["تاريخ الميلاد", "تاريخ الازدياد", "الميلاد", "الازدياد"],
             5,
         )
         col_total_score = find_col(
-            df_emp,
+            raw_emp,
             ["المجموع", "مجموع", "النقاط", "نقطة"],
             6,
         )
         col_age = find_col(
-            df_emp,
+            raw_emp,
             ["السن", "العمر"],
             7,
         )
+        col_criterion = find_col(
+            raw_emp,
+            ["معيار الترتيب", "معيار"],
+            None,
+        )
         col_granted_inst = find_col(
-            df_emp,
+            raw_emp,
             ["المؤسسة الممنوحة", "المؤسسه الممنوحه", "الممنوحة"],
             None,
             exclude_cols={col_curr_inst} if col_curr_inst else set(),
         )
         if col_granted_inst is None:
             col_granted_inst = "المؤسسة الممنوحة"
-            if col_granted_inst not in df_emp.columns:
-                df_emp[col_granted_inst] = ""
-            summary["granted_col_created"] = True
+            if col_granted_inst not in raw_emp.columns:
+                raw_emp[col_granted_inst] = ""
 
         choice_cols = find_choice_cols(
-            df_emp,
+            raw_emp,
             exclude_cols={c for c in [col_curr_inst, col_granted_inst] if c},
             max_choices=5,
         )
-        col_decision = find_col(df_emp, ["القرار", "الملاحظة"], None)
+        col_decision = find_col(raw_emp, ["القرار", "الملاحظة"], None)
 
-        df_emp = sort_by_combined_criterion(df_emp, col_total_score, col_age, col_birth)
+        valid_mask = raw_emp.apply(
+            lambda r: any(
+                clean_str(r[c]) != ""
+                for c in [col_fname, col_lname, col_curr_inst, col_criterion, col_total_score]
+                + choice_cols
+                if c and c in raw_emp.columns
+            ),
+            axis=1,
+        )
+        df_emp = raw_emp[valid_mask].copy().reset_index(drop=True)
+        summary["total_emp"] = len(df_emp)
+
+        df_emp = sort_by_criterion_only(df_emp, col_criterion)
 
         inst_pool: dict[str, dict] = {}
         inst_order: list[str] = []
@@ -554,7 +565,6 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
         moved_flags: list[bool] = [False] * n_rows
         deferred_forced_indices: list[int] = []
 
-        # الدورة الأولى: اختبار الخيارات (1..5) بالترتيب
         for idx, (_, row) in enumerate(df_emp.iterrows()):
             curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
             curr_norm = (
@@ -611,7 +621,6 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
 
         summary["deferred_forced"] = len(deferred_forced_indices)
 
-        # الدورة الثانية: الموظف المجبَر الذي لم تُلبَّ رغباته (1..5) ينافس على المناصب المتبقية
         for idx in deferred_forced_indices:
             row = df_emp.iloc[idx]
             curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
@@ -690,6 +699,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
             curr_inst = clean_str(row[col_curr_inst]) if col_curr_inst else ""
             granted_inst = clean_str(row[col_granted_inst]) if col_granted_inst else ""
             decision = clean_str(row[col_decision]) if col_decision else ""
+            crit_val = clean_str(row[col_criterion]) if col_criterion else ""
             total_val = clean_str(row[col_total_score]) if col_total_score else ""
             age_val = clean_str(row[col_age]) if col_age else ""
             birth_val = clean_str(row[col_birth]) if col_birth else ""
@@ -717,11 +727,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                 outgoing_by_norm[curr_norm] = outgoing_by_norm.get(curr_norm, 0) + 1
                 incoming_by_norm[granted_norm] = incoming_by_norm.get(granted_norm, 0) + 1
 
-            comb_key = build_combined_sort_key(
-                row[col_total_score] if col_total_score else None,
-                row[col_age] if col_age else None,
-                row[col_birth] if col_birth else None,
-            )
+            c_key = parse_criterion_key(row[col_criterion] if col_criterion else None)
 
             if curr_inst:
                 if actually_moved:
@@ -734,13 +740,12 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                 reports_rows.append({
                     "المؤسسة": curr_inst,
                     "_inst_norm": curr_norm,
-                    "_c_t_grp": comb_key[0],
-                    "_c_t_val": comb_key[1],
-                    "_c_a_grp": comb_key[2],
-                    "_c_a_val": comb_key[3],
+                    "_c_grp": c_key[0],
+                    "_c_val": c_key[1],
                     "_seq": seq_idx,
                     "الرقم": emp_id,
                     "الموظف": full_name,
+                    "معيار الترتيب": crit_val,
                     "المجموع": total_val,
                     "السن": age_val,
                     "تاريخ الميلاد": birth_val,
@@ -753,13 +758,12 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
                 reports_rows.append({
                     "المؤسسة": granted_inst,
                     "_inst_norm": granted_norm,
-                    "_c_t_grp": comb_key[0],
-                    "_c_t_val": comb_key[1],
-                    "_c_a_grp": comb_key[2],
-                    "_c_a_val": comb_key[3],
+                    "_c_grp": c_key[0],
+                    "_c_val": c_key[1],
                     "_seq": seq_idx,
                     "الرقم": emp_id,
                     "الموظف": full_name,
+                    "معيار الترتيب": crit_val,
                     "المجموع": total_val,
                     "السن": age_val,
                     "تاريخ الميلاد": birth_val,
@@ -828,8 +832,8 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
     df_reports = pd.DataFrame(reports_rows)
     if not df_reports.empty:
         df_reports = df_reports.sort_values(
-            by=["_c_t_grp", "_c_t_val", "_c_a_grp", "_c_a_val", "_seq"],
-            ascending=[True, True, True, True, True],
+            by=["_c_grp", "_c_val", "_seq"],
+            ascending=[True, True, True],
             kind="mergesort",
         ).reset_index(drop=True)
 
@@ -915,7 +919,7 @@ if uploaded_file is not None:
             m4.metric("المحوّلون إليها حديثاً", incoming_count)
 
             view_df = scoped_df.drop(
-                columns=["_inst_norm", "_c_t_grp", "_c_t_val", "_c_a_grp", "_c_a_val", "_seq"],
+                columns=["_inst_norm", "_c_grp", "_c_val", "_seq"],
                 errors="ignore",
             )
             st.dataframe(view_df, use_container_width=True)
@@ -926,7 +930,7 @@ if uploaded_file is not None:
             df_item.to_excel(writer, sheet_name=name[:31], index=False)
         if has_reports:
             export_rep = st.session_state.reports_df.drop(
-                columns=["_inst_norm", "_c_t_grp", "_c_t_val", "_c_a_grp", "_c_a_val", "_seq"],
+                columns=["_inst_norm", "_c_grp", "_c_val", "_seq"],
                 errors="ignore",
             )
             export_rep.to_excel(writer, sheet_name="تقارير_المؤسسات", index=False)
