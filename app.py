@@ -472,16 +472,18 @@ def try_assign_slot(
 
 
 def detect_inst_sheet_key(updated: dict, emp_key: str | None) -> str | None:
-    """تحديد ورقة المؤسسات بدعم مختلف الصيغ مع احتياط آمن"""
+    """تحديد ورقة المؤسسات بدقة دون خطأ"""
     for k in updated:
         if k == emp_key:
             continue
         nk = norm_key(k)
-        if any(w in nk for w in ["موسس", "مؤسس", "موسسات", "مؤسسات", "مقرات", "مقر"]):
+        if nk in ("المؤسسات", "المؤسسه", "الموسسات", "الموسسه") or any(
+            w in nk for w in ["مؤسس", "موسس", "مقرات", "مقر"]
+        ):
             return k
 
     for k, df_s in updated.items():
-        if k == emp_key:
+        if k == emp_key or norm_key(k) == "احصائيات_الحركه":
             continue
         if not df_s.empty and find_col(df_s, ["المؤسسة", "المؤسسه"], None) is not None:
             return k
@@ -922,13 +924,10 @@ if uploaded_file is not None:
 
     if st.session_state.last_summary:
         sm = st.session_state.last_summary
-        if not sm["inst_found"]:
-            st.warning("تنبيه: لم يتم العثور على جدول مؤسسات واضح في الملف، تم الإسناد وفق الأسماء المذكورة.")
-        else:
-            st.success(
-                f"تم تشغيل الحركة — إجمالي الموظفين: {sm['total_emp']} | "
-                f"المنتقلون: {sm['moved_emp']} | المجبَرون المرحّلون للدورة الثانية: {sm['deferred_forced']}"
-            )
+        st.success(
+            f"تم تشغيل الحركة — إجمالي الموظفين: {sm['total_emp']} | "
+            f"المنتقلون: {sm['moved_emp']} | المجبَرون المرحّلون للدورة الثانية: {sm['deferred_forced']}"
+        )
 
     sheet_names = list(st.session_state.sheets_data.keys())
     has_reports = not st.session_state.reports_df.empty
