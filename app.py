@@ -211,6 +211,7 @@ with st.sidebar:
         st.session_state.pop("sheets_data", None)
         st.session_state.pop("reports_df", None)
         st.session_state.pop("loaded_file_id", None)
+        st.session_state.pop("run_summary", None)
         st.rerun()
 
 render_styled_header()
@@ -235,14 +236,25 @@ def norm_key(val: str) -> str:
     return s
 
 
-def find_col(df: pd.DataFrame, candidates: list[str], fallback_idx: int | None = None) -> str | None:
+def find_col(
+    df: pd.DataFrame,
+    candidates: list[str],
+    fallback_idx: int | None = None,
+    exclude_cols: set[str] | None = None,
+) -> str | None:
+    excluded = exclude_cols or set()
     for col in df.columns:
-        c_clean = clean_str(col)
+        if col in excluded:
+            continue
+        c_norm = norm_key(col)
         for cand in candidates:
-            if c_clean == cand or cand in c_clean:
+            cand_norm = norm_key(cand)
+            if c_norm == cand_norm or cand_norm in c_norm:
                 return col
     if fallback_idx is not None and 0 <= fallback_idx < len(df.columns):
-        return df.columns[fallback_idx]
+        fb_col = df.columns[fallback_idx]
+        if fb_col not in excluded:
+            return fb_col
     return None
 
 
@@ -255,7 +267,7 @@ def format_num(val: float) -> int | float:
     return int(val) if float(val).is_integer() else round(float(val), 2)
 
 
-def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
+def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
     updated = {k: v.copy() for k, v in sheets_dict.items() if norm_key(k) != "النتائج"}
 
     emp_key = next((k for k in updated if "موظف" in norm_key(k)), None)
@@ -265,15 +277,34 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
     outgoing_by_norm = {}
     incoming_by_norm = {}
 
+    summary = {
+        "curr_col": None,
+        "granted_col": None,
+        "moved": 0,
+        "stable": 0,
+    }
+
     if emp_key is not None:
         df_emp = updated[emp_key].copy()
 
         col_num = find_col(df_emp, ["رقم"], 0)
         col_fname = find_col(df_emp, ["اللقب"], 1)
         col_lname = find_col(df_emp, ["الاسم"], 2)
-        col_curr_inst = find_col(df_emp, ["المؤسسة الحالية"], 4)
-        col_granted_inst = find_col(df_emp, ["المؤسسة الممنوحة"], 14)
+        col_curr_inst = find_col(
+            df_emp,
+            ["المؤسسة الحالية", "المؤسسه الحاليه", "الحالية"],
+            4,
+        )
+        col_granted_inst = find_col(
+            df_emp,
+            ["المؤسسة الممنوحة", "المؤسسه الممنوحه", "الممنوحة"],
+            14,
+            exclude_cols={col_curr_inst} if col_curr_inst else set(),
+        )
         col_decision = find_col(df_emp, ["القرار", "الملاحظة"], 15)
+
+        summary["curr_col"] = str(col_curr_inst)
+        summary["granted_col"] = str(col_granted_inst)
 
         for _, row in df_emp.iterrows():
             emp_id = clean_str(row[col_num]) if col_num else ""
@@ -296,16 +327,17 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             curr_norm = norm_key(curr_inst)
             granted_norm = norm_key(granted_inst)
 
-            left_curr = bool(curr_norm and granted_norm and curr_norm != granted_norm)
-            arrived_granted = bool(granted_norm and curr_norm and granted_norm != curr_norm)
+            has_moved = bool(curr_norm and granted_norm and curr_norm != granted_norm)
 
-            if left_curr:
+            if has_moved:
+                summary["moved"] += 1
                 outgoing_by_norm[curr_norm] = outgoing_by_norm.get(curr_norm, 0) + 1
-            if arrived_granted:
                 incoming_by_norm[granted_norm] = incoming_by_norm.get(granted_norm, 0) + 1
+            elif curr_norm:
+                summary["stable"] += 1
 
             if curr_inst:
-                if left_curr:
+                if has_moved:
                     status_curr = "مغادر / محوّل"
                     relation_info = f"الوجهة: {granted_inst}"
                 else:
@@ -322,7 +354,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                     "القرار": decision,
                 })
 
-            if arrived_granted:
+            if has_moved and granted_inst:
                 reports_rows.append({
                     "المؤسسة": granted_inst,
                     "_inst_norm": granted_norm,
@@ -335,7 +367,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
 
         if inst_key is not None:
             df_inst = updated[inst_key].copy()
-            col_inst_name = find_col(df_inst, ["المؤسسة"], 0)
+            col_inst_name = find_col(df_inst, ["المؤسسة", "المؤسسه"], 0)
             col_vacant = find_col(df_inst, ["شاغر"], 1)
             col_reserved = find_col(df_inst, ["محجوز"], 2)
             col_pot_vac = find_col(df_inst, ["محتمل الشغور"], 3)
@@ -379,7 +411,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             updated[inst_key] = df_inst
 
     df_reports = pd.DataFrame(reports_rows)
-    return updated, df_reports
+    return updated, df_reports, summary
 
 
 uploaded_file = st.file_uploader(
@@ -399,13 +431,18 @@ if uploaded_file is not None:
             if norm_key(name) != "النتائج"
         }
         st.session_state.reports_df = pd.DataFrame()
+        st.session_state.run_summary = {}
         st.session_state.loaded_file_id = file_id
 
     if st.button("تشغيل الحركة", type="primary"):
-        updated_sheets, df_rep = run_movement(st.session_state.sheets_data)
+        updated_sheets, df_rep, summ = run_movement(st.session_state.sheets_data)
         st.session_state.sheets_data = updated_sheets
         st.session_state.reports_df = df_rep
-        st.success("تم تشغيل الحركة وتحديث جدول المؤسسات وتوليد التقارير بنجاح.")
+        st.session_state.run_summary = summ
+        st.success(
+            f"تم تشغيل الحركة — المحوّلون: {summ.get('moved', 0)} | المثبّتون: {summ.get('stable', 0)} | "
+            f"عمود الحالية: ({summ.get('curr_col')}) | عمود الممنوحة: ({summ.get('granted_col')})"
+        )
 
     sheet_names = list(st.session_state.sheets_data.keys())
     has_reports = not st.session_state.reports_df.empty
