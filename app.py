@@ -174,6 +174,9 @@ if "authenticated" not in st.session_state:
 if "run_count" not in st.session_state:
     st.session_state.run_count = 0
 
+if "last_summary" not in st.session_state:
+    st.session_state.last_summary = None
+
 if not st.session_state.authenticated:
     apply_login_backdrop(overlay_opacity=0.48)
     render_styled_header(
@@ -214,6 +217,7 @@ with st.sidebar:
         st.session_state.pop("sheets_data", None)
         st.session_state.pop("reports_df", None)
         st.session_state.pop("loaded_file_id", None)
+        st.session_state.last_summary = None
         st.session_state.run_count = 0
         st.rerun()
 
@@ -269,7 +273,7 @@ def find_choice_cols(
     exclude_cols: set[str] | None = None,
     max_choices: int = 5,
 ) -> list[str]:
-    """اكتشاف أعمدة الخيارات حتى 5 خيارات بالترتيب (الخيار 1 .. الخيار 5)"""
+    """اكتشاف أعمدة الخيارات حتى 5 خيارات بالترتيب"""
     excluded = exclude_cols or set()
     numbered: dict[int, str] = {}
     unnumbered: list[str] = []
@@ -347,7 +351,6 @@ def parse_age_key(age_val, birth_val) -> tuple[int, float]:
 
 
 def build_combined_sort_key(total_val, age_val, birth_val) -> tuple[int, float, int, float]:
-    """دمج المجموع والسن في معيار ترتيب واحد"""
     t_grp, t_score = parse_total_score(total_val)
     a_grp, a_val = parse_age_key(age_val, birth_val)
     return (t_grp, t_score, a_grp, a_val)
@@ -410,6 +413,7 @@ def try_assign_slot(
     post_t: str,
     inst_pool: dict[str, dict],
     used_vacant_by_norm: dict[str, int],
+    used_freed_by_norm: dict[str, int],
     used_forced_by_norm: dict[str, int],
 ) -> bool:
     """محاولة إسناد منصب متاح في مؤسسة موجودة بالخريطة وتحرير منصب المغادر كشاغر"""
@@ -427,6 +431,7 @@ def try_assign_slot(
         assigned_ok = True
     elif slot_info["freed_vac"] > 0:
         slot_info["freed_vac"] -= 1
+        used_freed_by_norm[target_norm] = used_freed_by_norm.get(target_norm, 0) + 1
         assigned_ok = True
     elif slot_info["forced_left"] > 0:
         slot_info["forced_left"] -= 1
@@ -441,7 +446,7 @@ def try_assign_slot(
     return assigned_ok
 
 
-def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
+def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
     updated = {k: v.copy() for k, v in sheets_dict.items() if norm_key(k) != "النتائج"}
 
     emp_key = next((k for k in updated if "موظف" in norm_key(k)), None)
@@ -451,10 +456,21 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
     outgoing_by_norm: dict[str, int] = {}
     incoming_by_norm: dict[str, int] = {}
     used_vacant_by_norm: dict[str, int] = {}
+    used_freed_by_norm: dict[str, int] = {}
     used_forced_by_norm: dict[str, int] = {}
+
+    summary = {
+        "emp_found": emp_key is not None,
+        "inst_found": inst_key is not None,
+        "total_emp": 0,
+        "moved_emp": 0,
+        "deferred_forced": 0,
+        "granted_col_created": False,
+    }
 
     if emp_key is not None:
         df_emp = updated[emp_key].copy()
+        summary["total_emp"] = len(df_emp)
 
         col_num = find_col(df_emp, ["الرقم", "رقم"], 0)
         col_fname = find_col(df_emp, ["اللقب"], 1)
@@ -486,6 +502,12 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             None,
             exclude_cols={col_curr_inst} if col_curr_inst else set(),
         )
+        if col_granted_inst is None:
+            col_granted_inst = "المؤسسة الممنوحة"
+            if col_granted_inst not in df_emp.columns:
+                df_emp[col_granted_inst] = ""
+            summary["granted_col_created"] = True
+
         choice_cols = find_choice_cols(
             df_emp,
             exclude_cols={c for c in [col_curr_inst, col_granted_inst] if c},
@@ -566,6 +588,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                     post_t,
                     inst_pool,
                     used_vacant_by_norm,
+                    used_freed_by_norm,
                     used_forced_by_norm,
                 ):
                     selected_transfer_norm = w_norm
@@ -585,6 +608,8 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                         inst_pool[curr_norm]["pot_left"] = max(
                             0, inst_pool[curr_norm]["pot_left"] - 1
                         )
+
+        summary["deferred_forced"] = len(deferred_forced_indices)
 
         # الدورة الثانية: الموظف المجبَر الذي لم تُلبَّ رغباته (1..5) ينافس على المناصب المتبقية
         for idx in deferred_forced_indices:
@@ -607,7 +632,6 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
 
             selected_second_norm = None
 
-            # أولاً: إعادة فحص خياراته (1..5) إن فُتح منصب خلالها
             for w_norm in valid_wishes:
                 if curr_norm and w_norm == curr_norm:
                     continue
@@ -617,12 +641,12 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                     post_t,
                     inst_pool,
                     used_vacant_by_norm,
+                    used_freed_by_norm,
                     used_forced_by_norm,
                 ):
                     selected_second_norm = w_norm
                     break
 
-            # ثانياً: المنافسة على أي منصب متبقٍ في جدول المؤسسات
             if not selected_second_norm and has_inst_map:
                 for cand_norm in inst_order:
                     if curr_norm and cand_norm == curr_norm:
@@ -633,6 +657,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                         post_t,
                         inst_pool,
                         used_vacant_by_norm,
+                        used_freed_by_norm,
                         used_forced_by_norm,
                     ):
                         selected_second_norm = cand_norm
@@ -688,6 +713,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             )
 
             if actually_moved:
+                summary["moved_emp"] += 1
                 outgoing_by_norm[curr_norm] = outgoing_by_norm.get(curr_norm, 0) + 1
                 incoming_by_norm[granted_norm] = incoming_by_norm.get(granted_norm, 0) + 1
 
@@ -765,13 +791,14 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                     out_cnt = int(outgoing_by_norm.get(i_norm, 0))
                     in_cnt = int(incoming_by_norm.get(i_norm, 0))
                     used_vac = int(used_vacant_by_norm.get(i_norm, 0))
+                    used_freed = int(used_freed_by_norm.get(i_norm, 0))
                     used_forced = int(used_forced_by_norm.get(i_norm, 0))
 
                     vac_init = int(max(0.0, to_num(df_inst.at[idx, col_vacant]) if col_vacant else 0.0))
                     forced_init = int(max(0.0, to_num(df_inst.at[idx, col_forced_or_res]) if col_forced_or_res else 0.0))
                     pot_init = int(max(0.0, to_num(df_inst.at[idx, col_pot_vac]) if col_pot_vac else 0.0))
 
-                    vac_updated = max(0, vac_init - used_vac + out_cnt)
+                    vac_updated = max(0, vac_init - used_vac + out_cnt - used_freed)
                     forced_updated = max(0, forced_init - used_forced)
                     pot_updated = max(0, pot_init - out_cnt)
 
@@ -806,7 +833,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
             kind="mergesort",
         ).reset_index(drop=True)
 
-    return updated, df_reports
+    return updated, df_reports, summary
 
 
 uploaded_file = st.file_uploader(
@@ -826,16 +853,26 @@ if uploaded_file is not None:
             if norm_key(name) != "النتائج"
         }
         st.session_state.reports_df = pd.DataFrame()
+        st.session_state.last_summary = None
         st.session_state.run_count = 0
         st.session_state.loaded_file_id = file_id
 
     if st.button("تشغيل الحركة", type="primary"):
-        updated_sheets, df_rep = run_movement(st.session_state.sheets_data)
+        updated_sheets, df_rep, run_summary = run_movement(st.session_state.sheets_data)
         st.session_state.sheets_data = updated_sheets
         st.session_state.reports_df = df_rep
+        st.session_state.last_summary = run_summary
         st.session_state.run_count += 1
-        st.success("تم تشغيل الحركة وتوزيع المناصب وتحديث صفحة المؤسسات بنجاح.")
         st.rerun()
+
+    if st.session_state.last_summary:
+        sm = st.session_state.last_summary
+        if not sm["inst_found"]:
+            st.warning("لم يتم العثور على ورقة باسم يتضمن «مؤسس» في ملف الإكسل.")
+        st.success(
+            f"تم تشغيل الحركة — إجمالي الموظفين: {sm['total_emp']} | "
+            f"المنتقلون: {sm['moved_emp']} | المجبَرون المرحّلون للدورة الثانية: {sm['deferred_forced']}"
+        )
 
     sheet_names = list(st.session_state.sheets_data.keys())
     has_reports = not st.session_state.reports_df.empty
