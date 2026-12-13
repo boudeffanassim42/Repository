@@ -378,6 +378,16 @@ def is_potential_vacancy_post(val) -> bool:
     return "محتمل" in n or "شغور" in n
 
 
+def match_existing_institution(raw_name: str, inst_pool: dict[str, dict]) -> str | None:
+    """إرجاع المفتاح المطبّع للمؤسسة فقط إذا كانت موجودة فعلياً في خريطة المؤسسات"""
+    wn = norm_key(raw_name)
+    if not wn or not inst_pool:
+        return None
+    if wn in inst_pool:
+        return wn
+    return None
+
+
 def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
     updated = {k: v.copy() for k, v in sheets_dict.items() if norm_key(k) != "النتائج"}
 
@@ -427,9 +437,6 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
 
         df_emp = sort_by_combined_criterion(df_emp, col_total_score, col_birth)
 
-        # خريطة المؤسسات الفعلية:
-        # - شاغر ومجبر متاحان للتنافس مباشرة.
-        # - محتمل الشغور محمي لصاحبه إلا إذا لُبّيت رغبته وانتقل، وعند التحرك من المؤسسة يُسجل كشاغر في نفس المؤسسة للتنافس عليه.
         inst_pool: dict[str, dict] = {}
         has_inst_map = False
 
@@ -480,57 +487,50 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                 curr_norm in protected_owner_by_inst and protected_owner_by_inst[curr_norm] == idx
             )
 
-            raw_wishes: list[tuple[str, str]] = []
+            valid_wishes: list[str] = []
             for c_col in choice_cols[:5]:
                 w_raw = clean_str(row[c_col])
-                w_norm = norm_key(w_raw)
-                if w_norm and all(w_norm != x[0] for x in raw_wishes):
-                    raw_wishes.append((w_norm, w_raw))
+                if not w_raw:
+                    continue
+                if has_inst_map:
+                    matched_norm = match_existing_institution(w_raw, inst_pool)
+                    if matched_norm and matched_norm not in valid_wishes:
+                        valid_wishes.append(matched_norm)
+                else:
+                    wn = norm_key(w_raw)
+                    if wn and wn not in valid_wishes:
+                        valid_wishes.append(wn)
 
-            valid_wishes: list[tuple[str, str]] = []
-            for w_norm, w_raw in raw_wishes:
-                if not has_inst_map or w_norm in inst_pool:
-                    valid_wishes.append((w_norm, w_raw))
-
-            explicit_stay_wish = any(w_norm == curr_norm for w_norm, _ in valid_wishes)
-
+            explicit_stay_wish = bool(curr_norm and curr_norm in valid_wishes)
             selected_transfer_norm = None
-            selected_transfer_name = ""
 
-            for w_norm, w_raw in valid_wishes:
-                if w_norm == curr_norm:
+            for w_norm in valid_wishes:
+                if curr_norm and w_norm == curr_norm:
                     continue
 
                 if has_inst_map:
                     slot_info = inst_pool[w_norm]
-                    # الأولوية للشواغر والمناصب المحولة/المحررة كشاغر ثم المجبر
                     if slot_info["vac_left"] > 0:
                         slot_info["vac_left"] -= 1
                         used_vacant_by_norm[w_norm] = used_vacant_by_norm.get(w_norm, 0) + 1
                         selected_transfer_norm = w_norm
-                        selected_transfer_name = slot_info["name"]
                         break
                     if slot_info["freed_vac"] > 0:
                         slot_info["freed_vac"] -= 1
                         selected_transfer_norm = w_norm
-                        selected_transfer_name = slot_info["name"]
                         break
                     if slot_info["forced_left"] > 0:
                         slot_info["forced_left"] -= 1
                         used_forced_by_norm[w_norm] = used_forced_by_norm.get(w_norm, 0) + 1
                         selected_transfer_norm = w_norm
-                        selected_transfer_name = slot_info["name"]
                         break
-                else:
-                    selected_transfer_norm = w_norm
-                    selected_transfer_name = w_raw
-                    break
 
             if selected_transfer_norm:
-                final_granted_col.append(selected_transfer_name)
+                dest_name = inst_pool[selected_transfer_norm]["name"]
+                final_granted_col.append(dest_name)
                 moved_flags.append(True)
 
-                # عند التحرك من المؤسسة: يسجل المنصب كشاغر في نفس المؤسسة للتنافس عليه
+                # إخلاء/إلقاء منصب المؤسسة الأصلية وإتاحته كشاغر للتنافس عليه
                 if curr_norm in inst_pool:
                     inst_pool[curr_norm]["freed_vac"] += 1
                     if is_curr_protected_owner or is_potential_vacancy_post(post_t):
@@ -573,7 +573,13 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
 
             curr_norm = norm_key(curr_inst)
             granted_norm = norm_key(granted_inst)
-            actually_moved = bool(has_moved and curr_norm and granted_norm and curr_norm != granted_norm)
+            actually_moved = bool(
+                has_moved
+                and curr_norm
+                and granted_norm
+                and curr_norm != granted_norm
+                and (not has_inst_map or granted_norm in inst_pool)
+            )
 
             if actually_moved:
                 outgoing_by_norm[curr_norm] = outgoing_by_norm.get(curr_norm, 0) + 1
@@ -627,8 +633,6 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                     "القرار": decision,
                 })
 
-        # تحديث صفحة المؤسسات بالموازاة:
-        # عند التحرك من المؤسسة يُسجّل كشاغر في نفس المؤسسة، ويُضاف المنصب المحوّل إلى المؤسسة الجديدة المنتقل إليها
         if inst_key is not None:
             df_inst = updated[inst_key].copy()
             col_inst_name = find_col(df_inst, ["المؤسسة", "المؤسسه"], 0)
@@ -654,11 +658,10 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame]:
                     used_vac = int(used_vacant_by_norm.get(i_norm, 0))
                     used_forced = int(used_forced_by_norm.get(i_norm, 0))
 
-                    vac_init = int(max(0.0, to_num(i_row[col_vac_i]) if col_vac_i and col_vac_i in df_inst.columns else to_num(df_inst.at[idx, col_vacant]) if col_vacant else 0.0))
+                    vac_init = int(max(0.0, to_num(df_inst.at[idx, col_vacant]) if col_vacant else 0.0))
                     forced_init = int(max(0.0, to_num(df_inst.at[idx, col_forced_or_res]) if col_forced_or_res else 0.0))
                     pot_init = int(max(0.0, to_num(df_inst.at[idx, col_pot_vac]) if col_pot_vac else 0.0))
 
-                    # في نفس المؤسسة: ما شُغل يُطرح وما تحرّر بالمغادرة يُسجّل كشاغر للتنافس عليه
                     vac_updated = max(0, vac_init - used_vac + out_cnt)
                     forced_updated = max(0, forced_init - used_forced)
                     pot_updated = max(0, pot_init - out_cnt)
