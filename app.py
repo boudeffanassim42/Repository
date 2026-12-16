@@ -1130,10 +1130,6 @@ if uploaded_file is not None:
                 )
             )
            st.dataframe(view_df, use_container_width=True)
-        c for c in view_df.columns
-        if any(k in str(c) for k in ("أسماء", "محول", "وافد", "مثب", "مؤجل"))
-    ],
-)
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
