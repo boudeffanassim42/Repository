@@ -1129,9 +1129,7 @@ if uploaded_file is not None:
                     errors="ignore",
                 )
             )
-            show_stats_table_safely(
-    view_df,
-    name_cols=[
+          st.dataframe(view_df, use_container_width=True) 
         c for c in view_df.columns
         if any(k in str(c) for k in ("أسماء", "محول", "وافد", "مثب", "مؤجل"))
     ],
