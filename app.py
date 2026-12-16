@@ -1129,7 +1129,13 @@ if uploaded_file is not None:
                     errors="ignore",
                 )
             )
-            st.dataframe(view_df, use_container_width=True)
+            show_stats_table_safely(
+    view_df,
+    name_cols=[
+        c for c in view_df.columns
+        if any(k in str(c) for k in ("أسماء", "محول", "وافد", "مثب", "مؤجل"))
+    ],
+)
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
