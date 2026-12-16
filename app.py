@@ -1129,7 +1129,7 @@ if uploaded_file is not None:
                     errors="ignore",
                 )
             )
-           st.dataframe(view_df, use_container_width=True)
+            st.dataframe(view_df, use_container_width=True)
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
