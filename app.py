@@ -1129,7 +1129,7 @@ if uploaded_file is not None:
                     errors="ignore",
                 )
             )
-                st.dataframe(view_df, use_container_width=True)
+           st.dataframe(view_df, use_container_width=True)
         c for c in view_df.columns
         if any(k in str(c) for k in ("أسماء", "محول", "وافد", "مثب", "مؤجل"))
     ],
