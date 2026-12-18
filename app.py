@@ -966,7 +966,7 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
             col_total = find_col(df_inst, ["المجموع"], 4)
             col_trans_to = find_col(df_inst, ["المناصب المحول إليها", "المحول إليها"], 5)
 
-           combined_col_name = "مجموع العمودين الأخيرين"
+          combined_col_name = "مجموع العمودين الأخيرين"
         orig_rem_col_name = "مناصب_أصلية_باقية"
         dup_col_name = "ملاحظة_الازدواجية"
 
