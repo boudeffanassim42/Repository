@@ -966,63 +966,83 @@ def run_movement(sheets_dict: dict) -> tuple[dict, pd.DataFrame, dict]:
             col_total = find_col(df_inst, ["المجموع"], 4)
             col_trans_to = find_col(df_inst, ["المناصب المحول إليها", "المحول إليها"], 5)
 
-            combined_col_name = "مجموع العمودين الأخيرين"
-            if combined_col_name not in df_inst.columns:
-                df_inst[combined_col_name] = pd.Series(
-                    [0] * len(df_inst), index=df_inst.index, dtype=object
+           combined_col_name = "مجموع العمودين الأخيرين"
+        orig_rem_col_name = "مناصب_أصلية_باقية"
+        dup_col_name = "ملاحظة_الازدواجية"
+
+        for col_name, default_val in (
+            (combined_col_name, 0),
+            (orig_rem_col_name, 0),
+            (dup_col_name, ""),
+        ):
+            if col_name not in df_inst.columns:
+                df_inst[col_name] = pd.Series(
+                    [default_val] * len(df_inst), index=df_inst.index, dtype="object"
                 )
 
-            if col_inst_name:
-                for idx, i_row in df_inst.iterrows():
-                    inst_name = clean_str(i_row[col_inst_name])
-                    if not inst_name:
-                        continue
+        if col_inst_name:
+            for idx, i_row in df_inst.iterrows():
+                inst_name = clean_str(i_row[col_inst_name])
+                if not inst_name:
+                    continue
 
-                    i_norm = norm_key(inst_name)
-                    out_cnt = int(outgoing_by_norm.get(i_norm, 0))
-                    in_cnt = int(incoming_by_norm.get(i_norm, 0))
-                    used_vac = int(used_vacant_by_norm.get(i_norm, 0))
-                    used_freed = int(used_freed_by_norm.get(i_norm, 0))
-                    used_forced = int(used_forced_by_norm.get(i_norm, 0))
+                i_norm = norm_key(inst_name)
+                out_cnt = int(outgoing_by_norm.get(i_norm, 0))
+                in_cnt = int(incoming_by_norm.get(i_norm, 0))
+                used_vac = int(used_vacant_by_norm.get(i_norm, 0))
+                used_freed = int(used_freed_by_norm.get(i_norm, 0))
+                used_forced = int(used_forced_by_norm.get(i_norm, 0))
 
-                    vac_init = int(max(0.0, to_num(i_row[col_vacant]) if col_vac_i else 0.0))
-                    forced_init = int(
-                        max(0.0, to_num(i_row[col_forced_or_res]) if col_forced_or_res else 0.0)
-                    )
-                    pot_init = int(max(0.0, to_num(i_row[col_pot_vac]) if col_pot_vac else 0.0))
+                vac_init = int(max(0.0, to_num(i_row[col_vacant]))) if col_vacant else 0
+                forced_init = (
+                    int(max(0.0, to_num(i_row[col_forced_or_res])))
+                    if col_forced_or_res
+                    else 0
+                )
+                pot_init = int(max(0.0, to_num(i_row[col_pot_vac]))) if col_pot_vac else 0
 
-                    vac_updated = int(max(0, vac_init - used_vac + out_cnt - used_freed))
-                    forced_updated = int(max(0, forced_init - used_forced))
-                    pot_updated = int(max(0, pot_init - out_cnt))
+                vac_updated = int(max(0, vac_init - used_vac + out_cnt - used_freed))
+                forced_updated = int(max(0, forced_init - used_forced))
+                pot_updated = int(max(0, pot_init - out_cnt))
 
-                    if col_vacant:
-                        df_inst.at[idx, col_vacant] = vac_updated
-                    if col_forced_or_res:
-                        df_inst.at[idx, col_forced_or_res] = forced_updated
-                    if col_pot_vac:
-                        df_inst.at[idx, col_pot_vac] = pot_updated
-                    if col_trans_to:
-                        df_inst.at[idx, col_trans_to] = int(in_cnt)
+                if col_vacant:
+                    df_inst.at[idx, col_vacant] = vac_updated
+                if col_forced_or_res:
+                    df_inst.at[idx, col_forced_or_res] = forced_updated
+                if col_pot_vac:
+                    df_inst.at[idx, col_pot_vac] = pot_updated
+                if col_trans_to:
+                    df_inst.at[idx, col_trans_to] = int(in_cnt)
 
-                    total_num = format_num(vac_updated + forced_updated + pot_updated)
-                    if col_total:
-                        df_inst.at[idx, col_total] = total_num
+                total_num = format_num(vac_updated + forced_updated + pot_updated)
+                if col_total:
+                    df_inst.at[idx, col_total] = total_num
 
-                    candidate_cols = [c for c in df_inst.columns if c != combined_col_name]
-                    if len(candidate_cols) >= 2:
-                        second_last_col = candidate_cols[-2]
-                        last_col = candidate_cols[-1]
-                        val_a = to_num(df_inst.at[idx, second_last_col])
-                        val_b = to_num(df_inst.at[idx, last_col])
-                        df_inst.at[idx, combined_col_name] = format_num(val_a + val_b)
+                orig_base = forced_init + pot_init
+                rem_orig = max(0, orig_base - out_cnt)
+                df_inst.at[idx, orig_rem_col_name] = int(rem_orig)
 
-            updated[inst_key] = sanitize_df_display(df_inst)
+                if rem_orig > 0 and in_cnt > 0:
+                    df_inst.at[idx, dup_col_name] = f"أصلي باقٍ ({rem_orig}) + وافد ({in_cnt})"
+                else:
+                    df_inst.at[idx, dup_col_name] = ""
 
-        stats_df = build_institution_stats_df(inst_pool, inst_display_order, emp_records)
-        if stats_key is not None:
-            updated[stats_key] = stats_df
-        else:
-            updated["إحصائيات_الحركة"] = stats_df
+                excluded_cols = {combined_col_name, orig_rem_col_name, dup_col_name}
+                candidate_cols = [c for c in df_inst.columns if c not in excluded_cols]
+                if len(candidate_cols) >= 2:
+                    second_last_col = candidate_cols[-2]
+                    last_col = candidate_cols[-1]
+                    val_a = to_num(df_inst.at[idx, second_last_col])
+                    val_b = to_num(df_inst.at[idx, last_col])
+                    df_inst.at[idx, combined_col_name] = format_num(val_a + val_b)
+
+        updated[inst_key] = sanitize_df_display(df_inst)
+
+    stats_df = build_institution_stats_df(inst_pool, inst_display_order, emp_records)
+    if stats_key is not None:
+        updated[stats_key] = stats_df
+    else:
+        updated["إحصائيات_الحركة"] = stats_df
 
     df_reports = pd.DataFrame(reports_rows)
     if not df_reports.empty:
